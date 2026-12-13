@@ -1,16 +1,18 @@
 """
-Rdx DZHQ BYPASS API — MULTI-ACCOUNT + ADMIN PANEL + API KEYS + RATE LIMITS + LIVE TESTER
+Rdx DZHQ BYPASS API — MULTI-ACCOUNT + ADMIN PANEL + API KEYS + CUSTOM URLS + MAINTENANCE MODE
 Developer: @itzrdxking
-Version: 2.2
+Version: 2.3
 
 Features:
 - Multi-account round-robin bypass
 - /admin panel (password: Deepak)
+- Maintenance Mode ON/OFF (blocks /bypass & /bypass/async with clean 503 JSON, shows on /status & /)
+- Custom URL Bypass Rules (add/toggle/delete custom source URL -> bypassed URL overrides; API serves them immediately)
 - API Key Manager (auto & manual key generation, days/expiry, per-minute & daily rate limits, pause/enable, extend, delete)
 - Live Status & Live Bypass Tester inside /admin
 - Add/Remove accounts & update session strings without restart
 - Pause/Resume per account or all + live stats per account
-- PERSISTENCE — accounts & API keys survive server restarts
+- PERSISTENCE — accounts, API keys, custom URLs & maintenance state survive server restarts
 - Nick_Bypass_Bot DM support + DZHQ Group + Alex Bypass API/Bot race
 - Bot toggles & modes (Parallel / DZHQ First / Nick First / Random Mode)
 
@@ -95,8 +97,10 @@ SECRET_KEY      = (
     or os.environ.get("SESSION_SECRET")
     or secrets.token_hex(32)
 )
-ACCOUNTS_FILE   = os.environ.get("ACCOUNTS_FILE", "accounts_data.json")
-API_KEYS_FILE   = os.environ.get("API_KEYS_FILE", "api_keys.json")
+ACCOUNTS_FILE      = os.environ.get("ACCOUNTS_FILE", "accounts_data.json")
+API_KEYS_FILE      = os.environ.get("API_KEYS_FILE", "api_keys.json")
+CUSTOM_BYPASS_FILE = os.environ.get("CUSTOM_BYPASS_FILE", "custom_bypasses.json")
+MAINTENANCE_FILE   = os.environ.get("MAINTENANCE_FILE", "maintenance_state.json")
 
 # Alex API is only used for the two supported short-link domains.
 ALEX_BYPASS_API = os.environ.get(
@@ -128,6 +132,18 @@ bot_settings = {
     "random_mode": False,
     "alex_bot": True,
 }
+
+# ── Maintenance Mode state ─────────────────────────────────────────────────────
+maintenance_state = {
+    "enabled": False,
+    "message": "API is currently under maintenance. Please try again shortly.",
+    "updated_at": None,
+}
+maintenance_lock = threading.Lock()
+
+# ── Custom URL Bypass Rules store ──────────────────────────────────────────────
+custom_bypasses = {}  # rule_id -> dict
+custom_bypass_lock = threading.Lock()
 
 # ── API Key settings & store ───────────────────────────────────────────────────
 api_key_settings = {
@@ -164,6 +180,185 @@ def _parse_iso(ts_str):
         return None
 
 
+def _normalize_url(raw):
+    u = str(raw or "").strip()
+    if not u:
+        return ""
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u
+    try:
+        parts = urllib.parse.urlsplit(u)
+        scheme = (parts.scheme or "https").lower()
+        host = (parts.hostname or "").lower()
+        port_part = f":{parts.port}" if parts.port else ""
+        path = parts.path.rstrip("/") or "/"
+        query = parts.query
+        return urllib.parse.urlunsplit((scheme, f"{host}{port_part}", path, query, ""))
+    except Exception:
+        return u.rstrip("/")
+
+
+def _same_link(left, right):
+    if not left or not right:
+        return False
+    return _normalize_url(left) == _normalize_url(right)
+
+
+# ==================== MAINTENANCE PERSISTENCE ====================
+def save_maintenance_to_file():
+    try:
+        with maintenance_lock:
+            payload = dict(maintenance_state)
+        with open(MAINTENANCE_FILE, "w") as f:
+            _json.dump(payload, f, indent=2)
+    except Exception as e:
+        print(f"⚠️ Could not save maintenance state: {e}")
+
+
+def load_maintenance_from_file():
+    if not os.path.exists(MAINTENANCE_FILE):
+        return
+    try:
+        with open(MAINTENANCE_FILE, "r") as f:
+            raw = _json.load(f)
+        if isinstance(raw, dict):
+            with maintenance_lock:
+                maintenance_state["enabled"] = bool(raw.get("enabled", False))
+                maintenance_state["message"] = str(
+                    raw.get("message")
+                    or "API is currently under maintenance. Please try again shortly."
+                ).strip()
+                maintenance_state["updated_at"] = raw.get("updated_at")
+            if maintenance_state["enabled"]:
+                print("🛠️ Maintenance Mode is ON (loaded from file)")
+    except Exception as e:
+        print(f"⚠️ Could not load maintenance file: {e}")
+
+
+def get_maintenance_snapshot():
+    with maintenance_lock:
+        return dict(maintenance_state)
+
+
+# ==================== CUSTOM URL BYPASSES ====================
+def save_custom_bypasses_to_file():
+    try:
+        with custom_bypass_lock:
+            items = list(custom_bypasses.values())
+        with open(CUSTOM_BYPASS_FILE, "w") as f:
+            _json.dump(items, f, indent=2)
+    except Exception as e:
+        print(f"⚠️ Could not save custom bypasses: {e}")
+
+
+def load_custom_bypasses_from_file():
+    if not os.path.exists(CUSTOM_BYPASS_FILE):
+        return
+    try:
+        with open(CUSTOM_BYPASS_FILE, "r") as f:
+            raw = _json.load(f)
+        items = raw.get("rules", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        with custom_bypass_lock:
+            custom_bypasses.clear()
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get("id") or uuid.uuid4())[:8]
+                src_raw = str(item.get("source_url") or "").strip()
+                dst_raw = str(item.get("bypassed_url") or "").strip()
+                if not src_raw or not dst_raw:
+                    continue
+                custom_bypasses[rid] = {
+                    "id": rid,
+                    "label": str(item.get("label") or "Custom URL").strip(),
+                    "source_url": src_raw,
+                    "normalized_source": item.get("normalized_source") or _normalize_url(src_raw),
+                    "bypassed_url": dst_raw,
+                    "enabled": bool(item.get("enabled", True)),
+                    "hit_count": int(item.get("hit_count", 0)),
+                    "last_hit": item.get("last_hit"),
+                    "created_at": item.get("created_at") or _utcnow().isoformat(),
+                }
+        print(f"🔗 Loaded {len(custom_bypasses)} custom bypass URLs from {CUSTOM_BYPASS_FILE}")
+    except Exception as e:
+        print(f"⚠️ Could not load custom bypasses file: {e}")
+
+
+def add_or_update_custom_bypass(source_url, bypassed_url, label="", rule_id=None):
+    src_clean = str(source_url or "").strip()
+    dst_clean = str(bypassed_url or "").strip()
+    if not src_clean or not dst_clean:
+        return None, "Both source_url and bypassed_url are required"
+    if not src_clean.startswith(("http://", "https://")):
+        src_clean = "https://" + src_clean
+    if not dst_clean.startswith(("http://", "https://")):
+        dst_clean = "https://" + dst_clean
+
+    norm_src = _normalize_url(src_clean)
+    now_iso = _utcnow().isoformat()
+
+    with custom_bypass_lock:
+        if rule_id and rule_id in custom_bypasses:
+            rec = custom_bypasses[rule_id]
+            rec["source_url"] = src_clean
+            rec["normalized_source"] = norm_src
+            rec["bypassed_url"] = dst_clean
+            if label is not None and str(label).strip():
+                rec["label"] = str(label).strip()
+        else:
+            # Update existing rule if same normalized source URL already exists
+            existing = next(
+                (r for r in custom_bypasses.values() if r.get("normalized_source") == norm_src),
+                None,
+            )
+            if existing:
+                existing["source_url"] = src_clean
+                existing["bypassed_url"] = dst_clean
+                existing["enabled"] = True
+                if label and str(label).strip():
+                    existing["label"] = str(label).strip()
+                rec = existing
+            else:
+                rid = str(uuid.uuid4())[:8]
+                rec = {
+                    "id": rid,
+                    "label": (str(label or "").strip() or "Custom Override"),
+                    "source_url": src_clean,
+                    "normalized_source": norm_src,
+                    "bypassed_url": dst_clean,
+                    "enabled": True,
+                    "hit_count": 0,
+                    "last_hit": None,
+                    "created_at": now_iso,
+                }
+                custom_bypasses[rid] = rec
+        snap = dict(rec)
+    save_custom_bypasses_to_file()
+    return snap, None
+
+
+def match_custom_bypass(link):
+    """Return matching custom bypass rule dict if enabled and matched, else None."""
+    norm_link = _normalize_url(link)
+    if not norm_link:
+        return None
+    with custom_bypass_lock:
+        matched = None
+        for r in custom_bypasses.values():
+            if not r.get("enabled", True):
+                continue
+            r_norm = r.get("normalized_source") or _normalize_url(r.get("source_url"))
+            if r_norm == norm_link or r.get("source_url", "").strip() == str(link).strip():
+                r["hit_count"] = int(r.get("hit_count", 0)) + 1
+                r["last_hit"] = _utcnow().isoformat()
+                matched = dict(r)
+                break
+    if matched:
+        save_custom_bypasses_to_file()
+    return matched
+
+
+# ==================== API KEY MANAGEMENT ====================
 def _sync_key_counters_locked(entry, now_mono=None):
     """Refresh daily rollover & prune >60s entries while holding api_keys_lock."""
     today = _today_utc_str()
@@ -1129,31 +1324,6 @@ def parse_alex_message(text, entities, sent_link):
     return r
 
 
-def _same_link(left, right):
-    if not left or not right:
-        return False
-    try:
-        a = urllib.parse.urlsplit(str(left).strip())
-        b = urllib.parse.urlsplit(str(right).strip())
-        return (
-            a.scheme.lower(),
-            (a.hostname or "").lower(),
-            a.port,
-            a.path.rstrip("/") or "/",
-            a.query,
-            a.fragment,
-        ) == (
-            b.scheme.lower(),
-            (b.hostname or "").lower(),
-            b.port,
-            b.path.rstrip("/") or "/",
-            b.query,
-            b.fragment,
-        )
-    except ValueError:
-        return str(left).strip().rstrip("/") == str(right).strip().rstrip("/")
-
-
 def make_alex_dm_handler(acc_id):
     async def on_dm(event):
         with accounts_lock:
@@ -1631,7 +1801,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .btn-red:hover { background:rgba(239,68,68,.25); }
   .modal-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.7); backdrop-filter:blur(8px); z-index:1000; align-items:center; justify-content:center; padding:1rem; }
   .modal-overlay.open { display:flex; }
-  .modal { background:var(--bg2); border:1px solid rgba(255,255,255,.1); border-radius:1.25rem; width:100%; max-width:520px; overflow:hidden; box-shadow:0 25px 50px rgba(0,0,0,.8); animation:slideUp .3s ease; }
+  .modal { background:var(--bg2); border:1px solid rgba(255,255,255,.1); border-radius:1.25rem; width:100%; max-width:540px; overflow:hidden; box-shadow:0 25px 50px rgba(0,0,0,.8); animation:slideUp .3s ease; }
   .modal-header { padding:1.25rem 1.5rem; border-bottom:1px solid var(--border); background:rgba(255,255,255,.02); }
   .modal-title { font-weight:800; text-transform:uppercase; letter-spacing:.08em; font-size:1rem; background:linear-gradient(90deg,var(--violet),var(--cyan)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }
   .modal-body { padding:1.5rem; }
@@ -1663,6 +1833,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .quota-chip { display:inline-block; padding:.14rem .42rem; border-radius:.35rem; font-size:.69rem; font-family:'JetBrains Mono',monospace; background:rgba(6,182,212,.1); color:var(--cyan); border:1px solid rgba(6,182,212,.22); margin-bottom:.2rem; }
   .quota-chip.warn { background:rgba(245,158,11,.12); color:var(--amber); border-color:rgba(245,158,11,.25); }
   .quota-chip.full { background:rgba(239,68,68,.12); color:var(--red); border-color:rgba(239,68,68,.25); }
+  .url-snippet { font-family:'JetBrains Mono',monospace; font-size:.74rem; word-break:break-all; max-width:260px; }
   @media (max-width:640px) { .sidebar{width:56px} .sidebar-logo-text,.sidebar-sub,.nav-item span{display:none} .nav-item{justify-content:center} .page{padding:1rem} .field-row{grid-template-columns:1fr} }
 </style>
 </head>
@@ -1694,6 +1865,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="sidebar-nav">
       <button class="nav-item active" onclick="showPage('dashboard')" id="nav-dashboard"><span class="nav-icon">📊</span><span>Dashboard</span></button>
+      <button class="nav-item" onclick="showPage('custom')" id="nav-custom"><span class="nav-icon">🔗</span><span>Custom URLs</span></button>
       <button class="nav-item" onclick="showPage('keys')" id="nav-keys"><span class="nav-icon">🔑</span><span>API Keys</span></button>
       <button class="nav-item" onclick="showPage('accounts')" id="nav-accounts"><span class="nav-icon">👤</span><span>Accounts</span></button>
       <button class="nav-item" onclick="showPage('bots')" id="nav-bots"><span class="nav-icon">⚡</span><span>Bots</span></button>
@@ -1712,11 +1884,28 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         <div class="page-sub">LIVE STATUS <span class="refresh-indicator"></span></div>
       </div>
       <div class="stat-grid" id="statGrid"></div>
+
+      <!-- Maintenance Mode Switch Card -->
+      <div class="glass" style="padding:1.25rem 1.5rem;margin-bottom:1.5rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+        <div style="flex:1;min-width:240px;">
+          <div style="font-weight:700;font-size:.95rem;" id="maintStatusTitle">Maintenance Mode: OFF</div>
+          <div class="text-xs text-muted text-mono" id="maintStatusSub" style="margin-top:.2rem;">When ON, /bypass and /bypass/async return HTTP 503 with your maintenance message.</div>
+          <div style="margin-top:.65rem;display:flex;gap:.5rem;flex-wrap:wrap;">
+            <input type="text" id="maintMsgInput" placeholder="Maintenance notice message..." style="flex:1;min-width:200px;background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.1);border-radius:.5rem;padding:.45rem .7rem;color:var(--text);font-family:'JetBrains Mono',monospace;font-size:.76rem;">
+            <button class="btn btn-sm btn-cyan" onclick="saveMaintenanceMessage()">Save Notice</button>
+          </div>
+        </div>
+        <label class="toggle-switch">
+          <input type="checkbox" id="maintToggle" onchange="toggleMaintenance(this.checked)">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+
       <div class="section-header">
         <div style="font-weight:700;font-size:.9rem;">Quick Actions</div>
         <div class="actions-bar">
-          <button class="btn btn-violet" onclick="showPage('keys');loadKeys()">🔑 Manage API Keys</button>
-          <button class="btn btn-cyan" onclick="showPage('tester')">🧪 Live Bypass Test</button>
+          <button class="btn btn-violet" onclick="showPage('custom');loadCustomBypasses()">🔗 Add Custom URL</button>
+          <button class="btn btn-cyan" onclick="showPage('keys');loadKeys()">🔑 Manage API Keys</button>
           <button class="btn btn-green" onclick="apiCall('POST','/admin/api/resume-all').then(()=>{toast('All resumed','success');refresh()})">▶ Resume All</button>
           <button class="btn btn-amber" onclick="apiCall('POST','/admin/api/pause-all').then(()=>{toast('All paused','success');refresh()})">⏸ Pause All</button>
         </div>
@@ -1726,6 +1915,45 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <thead><tr><th>Account</th><th>Status</th><th>Bypasses</th><th>Win Rate</th><th>Last Used</th></tr></thead>
           <tbody id="dashTable"><tr><td colspan="5" class="empty-state">Loading...</td></tr></tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- Custom URL Bypass Rules -->
+    <div class="page" id="page-custom">
+      <div class="page-header">
+        <div class="page-title">Custom URL Bypass Rules</div>
+        <div class="page-sub">MANUAL OVERRIDES FOR UNSUPPORTED OR CUSTOM SHORT LINKS</div>
+      </div>
+
+      <div class="glass" style="padding:1.25rem 1.5rem;margin-bottom:1.5rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:700;font-size:.92rem;">How Custom URL Bypass Works</div>
+          <div class="text-xs text-muted text-mono" style="margin-top:.2rem;">If a link doesn't bypass automatically, add its Source URL and Bypassed URL here. Any request to /bypass or /bypass/async for that link will immediately return your custom bypassed URL.</div>
+        </div>
+        <div class="actions-bar">
+          <button class="btn btn-cyan" onclick="loadCustomBypasses()">🔄 Refresh</button>
+          <button class="btn btn-violet" onclick="openCustomModal()">➕ Add Custom URL</button>
+        </div>
+      </div>
+
+      <div class="glass">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Label</th>
+                <th>Source Link</th>
+                <th>Bypassed Link</th>
+                <th>Status</th>
+                <th>Hits</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="customTable">
+              <tr><td colspan="6" class="empty-state">Loading custom URLs...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -2012,6 +2240,31 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- Custom URL Modal -->
+<div class="modal-overlay" id="customModal">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title" id="customModalTitle">Add Custom Bypass URL</div></div>
+    <div class="modal-body">
+      <div class="field">
+        <label>Label / Note</label>
+        <input type="text" id="customLabelInput" placeholder="e.g. Special Link #1">
+      </div>
+      <div class="field">
+        <label>Source Link (Original URL)</label>
+        <input type="text" id="customSrcInput" placeholder="https://example.com/short-xyz">
+      </div>
+      <div class="field">
+        <label>Bypassed Link (Final Destination URL)</label>
+        <input type="text" id="customDstInput" placeholder="https://mediafire.com/file/...">
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal('customModal')">Cancel</button>
+      <button class="btn btn-violet" onclick="submitCustomBypass()">Save Rule</button>
+    </div>
+  </div>
+</div>
+
 <!-- Generate API Key Modal -->
 <div class="modal-overlay" id="keyModal">
   <div class="modal">
@@ -2107,6 +2360,7 @@ let token = localStorage.getItem(TOKEN_KEY) || '';
 let currentSessionAccId = null;
 let currentExtendKey = null;
 let currentLimitsKey = null;
+let currentEditCustomId = null;
 let refreshTimer = null;
 
 (function() {
@@ -2164,6 +2418,8 @@ function showApp() {
   document.getElementById('mainApp').classList.add('visible');
   startRefresh();
   loadBotsStatus();
+  loadMaintenance();
+  loadCustomBypasses();
   loadKeys();
   loadLiveStatus();
 }
@@ -2180,6 +2436,8 @@ function showPage(name) {
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById('page-'+name).classList.add('active');
   document.getElementById('nav-'+name).classList.add('active');
+  if (name === 'dashboard') loadMaintenance();
+  if (name === 'custom') loadCustomBypasses();
   if (name === 'keys') loadKeys();
   if (name === 'tester') { loadKeys(); loadLiveStatus(); }
 }
@@ -2234,6 +2492,115 @@ function timeAgo(iso) {
   const h = Math.floor(m/60);
   if (h < 24) return h + 'h ago';
   return Math.floor(h/24) + 'd ago';
+}
+
+// ── Maintenance Mode ─────────────────────────────────────────────────
+async function loadMaintenance() {
+  try {
+    const d = await apiCall('GET', '/admin/api/maintenance');
+    _applyMaintenance(d);
+  } catch (e) {}
+}
+
+function _applyMaintenance(d) {
+  const enab = !!d.enabled;
+  const tgl = document.getElementById('maintToggle');
+  const title = document.getElementById('maintStatusTitle');
+  const inp = document.getElementById('maintMsgInput');
+  if (tgl) tgl.checked = enab;
+  if (title) {
+    title.textContent = `Maintenance Mode: ${enab ? 'ON (Blocking Bypass)' : 'OFF (Normal)'}`;
+    title.style.color = enab ? 'var(--amber)' : 'var(--green)';
+  }
+  if (inp && typeof d.message === 'string' && document.activeElement !== inp) {
+    inp.value = d.message;
+  }
+}
+
+async function toggleMaintenance(enabled) {
+  try {
+    const msg = (document.getElementById('maintMsgInput')?.value || '').trim();
+    const d = await apiCall('POST', '/admin/api/maintenance', { enabled, message: msg || undefined });
+    _applyMaintenance(d);
+    toast(`Maintenance mode ${enabled ? 'ON' : 'OFF'}`, 'success');
+  } catch (e) { toast(e.message, 'error'); loadMaintenance(); }
+}
+
+async function saveMaintenanceMessage() {
+  try {
+    const enabled = !!document.getElementById('maintToggle')?.checked;
+    const msg = (document.getElementById('maintMsgInput')?.value || '').trim();
+    const d = await apiCall('POST', '/admin/api/maintenance', { enabled, message: msg });
+    _applyMaintenance(d);
+    toast('Maintenance notice saved', 'success');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// ── Custom URL Bypass Rules ──────────────────────────────────────────
+async function loadCustomBypasses() {
+  try {
+    const d = await apiCall('GET', '/admin/api/custom-bypasses');
+    const list = d.rules || [];
+    document.getElementById('customTable').innerHTML = list.length ? list.map(r => `<tr>
+      <td><b>${esc(r.label)}</b><div class="text-xs text-muted text-mono">ID: ${esc(r.id)}</div></td>
+      <td><div class="url-snippet">${esc(r.source_url)}</div></td>
+      <td><div class="url-snippet" style="color:var(--green)">${esc(r.bypassed_url)}</div></td>
+      <td>${statusBadge(r.enabled ? 'active' : 'disabled')}</td>
+      <td class="text-mono text-xs"><b>${r.hit_count || 0}</b><div class="text-muted">${r.last_hit ? timeAgo(r.last_hit) : 'Never'}</div></td>
+      <td>
+        <div style="display:flex;gap:.3rem;flex-wrap:wrap;">
+          <button class="btn btn-sm btn-cyan" onclick="openCustomModal('${esc(r.id)}','${esc(r.label)}','${esc(r.source_url)}','${esc(r.bypassed_url)}')">Edit</button>
+          <button class="btn btn-sm ${r.enabled ? 'btn-amber' : 'btn-green'}" onclick="toggleCustomBypass('${esc(r.id)}', ${!r.enabled})">${r.enabled ? 'Disable' : 'Enable'}</button>
+          <button class="btn btn-sm btn-red" onclick="deleteCustomBypass('${esc(r.id)}')">🗑</button>
+        </div>
+      </td>
+    </tr>`).join('') : '<tr><td colspan="6" class="empty-state">No custom URL bypasses added yet. Click "Add Custom URL".</td></tr>';
+  } catch (e) {}
+}
+
+function openCustomModal(id='', label='', src='', dst='') {
+  currentEditCustomId = id || null;
+  document.getElementById('customModalTitle').textContent = id ? 'Edit Custom Bypass URL' : 'Add Custom Bypass URL';
+  document.getElementById('customLabelInput').value = label;
+  document.getElementById('customSrcInput').value = src;
+  document.getElementById('customDstInput').value = dst;
+  document.getElementById('customModal').classList.add('open');
+}
+
+async function submitCustomBypass() {
+  const label = document.getElementById('customLabelInput').value.trim();
+  const source_url = document.getElementById('customSrcInput').value.trim();
+  const bypassed_url = document.getElementById('customDstInput').value.trim();
+  if (!source_url || !bypassed_url) { toast('Both Source Link and Bypassed Link are required', 'error'); return; }
+  try {
+    const r = await apiCall('POST', '/admin/api/custom-bypasses', {
+      id: currentEditCustomId,
+      label,
+      source_url,
+      bypassed_url,
+    });
+    if (r.error) { toast(r.error, 'error'); return; }
+    toast('Custom bypass URL saved!', 'success');
+    closeModal('customModal');
+    loadCustomBypasses();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function toggleCustomBypass(id, enabled) {
+  try {
+    await apiCall('POST', '/admin/api/custom-bypasses/toggle', { id, enabled });
+    toast(`Custom URL ${enabled ? 'enabled' : 'disabled'}`, 'success');
+    loadCustomBypasses();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function deleteCustomBypass(id) {
+  if (!confirm('Delete this custom URL rule?')) return;
+  try {
+    await apiCall('DELETE', '/admin/api/custom-bypasses/' + encodeURIComponent(id));
+    toast('Custom URL deleted', 'success');
+    loadCustomBypasses();
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 async function toggleAcc(id, action) {
@@ -2479,6 +2846,7 @@ async function runLiveBypass(useAsync) {
       meta.textContent = `HTTP ${r.status} · Client elapsed: ${elapsed}ms`;
       out.textContent = JSON.stringify(d, null, 2);
       loadKeys();
+      loadCustomBypasses();
     } else {
       const r = await fetch('/bypass/async?' + qs.toString());
       const d = await r.json();
@@ -2498,6 +2866,7 @@ async function runLiveBypass(useAsync) {
         if (sd.status === 'success' || sd.status === 'failed') break;
       }
       loadKeys();
+      loadCustomBypasses();
     }
   } catch (e) {
     meta.textContent = 'Request failed';
@@ -2618,6 +2987,78 @@ def admin_api_login():
     admin_tokens.add(token)
     threading.Timer(86400, lambda: admin_tokens.discard(token)).start()
     return jsonify({"token": token, "message": "Login successful"})
+
+
+# ── Maintenance Admin Endpoints ────────────────────────────────────────────────
+@app.route('/admin/api/maintenance', methods=['GET'])
+@require_auth
+def admin_get_maintenance():
+    return jsonify(get_maintenance_snapshot())
+
+
+@app.route('/admin/api/maintenance', methods=['POST'])
+@require_auth
+def admin_set_maintenance():
+    d = request.get_json(silent=True) or {}
+    with maintenance_lock:
+        if "enabled" in d:
+            maintenance_state["enabled"] = bool(d.get("enabled"))
+        if "message" in d and str(d.get("message") or "").strip():
+            maintenance_state["message"] = str(d.get("message")).strip()
+        maintenance_state["updated_at"] = _utcnow().isoformat()
+        snap = dict(maintenance_state)
+    save_maintenance_to_file()
+    return jsonify(snap)
+
+
+# ── Custom URL Bypass Admin Endpoints ──────────────────────────────────────────
+@app.route('/admin/api/custom-bypasses', methods=['GET'])
+@require_auth
+def admin_list_custom_bypasses():
+    with custom_bypass_lock:
+        items = list(custom_bypasses.values())
+    return jsonify({"total": len(items), "rules": items})
+
+
+@app.route('/admin/api/custom-bypasses', methods=['POST'])
+@require_auth
+def admin_save_custom_bypass():
+    d = request.get_json(silent=True) or {}
+    rec, err = add_or_update_custom_bypass(
+        source_url=d.get("source_url", ""),
+        bypassed_url=d.get("bypassed_url", ""),
+        label=d.get("label", ""),
+        rule_id=d.get("id"),
+    )
+    if err:
+        return jsonify({"error": err}), 400
+    return jsonify({"success": True, "rule": rec})
+
+
+@app.route('/admin/api/custom-bypasses/toggle', methods=['POST'])
+@require_auth
+def admin_toggle_custom_bypass():
+    d = request.get_json(silent=True) or {}
+    rid = str(d.get("id", "")).strip()
+    enab = bool(d.get("enabled", True))
+    with custom_bypass_lock:
+        if rid not in custom_bypasses:
+            return jsonify({"error": "Custom rule not found"}), 404
+        custom_bypasses[rid]["enabled"] = enab
+        snap = dict(custom_bypasses[rid])
+    save_custom_bypasses_to_file()
+    return jsonify({"success": True, "rule": snap})
+
+
+@app.route('/admin/api/custom-bypasses/<rule_id>', methods=['DELETE'])
+@require_auth
+def admin_delete_custom_bypass(rule_id):
+    with custom_bypass_lock:
+        if rule_id not in custom_bypasses:
+            return jsonify({"error": "Custom rule not found"}), 404
+        del custom_bypasses[rule_id]
+    save_custom_bypasses_to_file()
+    return jsonify({"success": True})
 
 
 # ── API Key Admin Endpoints ────────────────────────────────────────────────────
@@ -2915,16 +3356,22 @@ def _public_status():
     with api_keys_lock:
         req_key = bool(api_key_settings.get("require_api_key", False))
         active_keys = sum(1 for k in api_keys.values() if _decorate_key(k)["valid_now"])
+    with custom_bypass_lock:
+        active_custom = sum(1 for r in custom_bypasses.values() if r.get("enabled", True))
+    maint = get_maintenance_snapshot()
     online = [a for a in accs if a["online"]]
     return {
-        "status":          True,
-        "developer":       DEVELOPER,
-        "api_online":      bool(ALEX_BYPASS_API) or len(online) > 0,
-        "total_accounts":  len(accs),
-        "online_accounts": len(online),
-        "alex_api":        bool(ALEX_BYPASS_API),
-        "require_api_key": req_key,
-        "active_api_keys": active_keys,
+        "status":           True,
+        "developer":        DEVELOPER,
+        "maintenance_mode": maint["enabled"],
+        "maintenance_msg":  maint["message"] if maint["enabled"] else None,
+        "api_online":       (not maint["enabled"]) and (bool(ALEX_BYPASS_API) or len(online) > 0 or active_custom > 0),
+        "total_accounts":   len(accs),
+        "online_accounts":  len(online),
+        "alex_api":         bool(ALEX_BYPASS_API),
+        "require_api_key":  req_key,
+        "active_api_keys":  active_keys,
+        "custom_urls":      active_custom,
         "bots": {
             "dzhq":        bot_settings.get("dzhq", True),
             "nick":        bot_settings.get("nick", True),
@@ -2949,6 +3396,7 @@ HOME_HTML = """<!doctype html><html><head><meta charset="utf-8">
 :root{--bg:#0b0f17;--card:#131a26;--line:#1f2a3a;--txt:#e6edf7;--mut:#8b9bb4;--grn:#22c55e;--red:#ef4444;--amb:#f59e0b;--cyn:#22d3ee}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px 16px}
 .wrap{max-width:820px;margin:0 auto}h1{font-size:1.45rem;margin:0 0 4px}.mut{color:var(--mut);font-size:.85rem}
+.mbanner{display:none;background:rgba(245,158,11,.14);border:1px solid rgba(245,158,11,.35);color:#fcd34d;padding:12px 14px;border-radius:12px;margin:14px 0;font-size:.9rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:20px 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
 .big{font-size:1.6rem;font-weight:700}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
@@ -2958,10 +3406,11 @@ HOME_HTML = """<!doctype html><html><head><meta charset="utf-8">
 code{background:#0f1621;border:1px solid var(--line);padding:2px 6px;border-radius:6px;color:var(--cyn)}
 </style></head><body><div class="wrap">
 <h1>⚡ Rdx Bypass API</h1><div class="mut" id="sub">Loading status…</div>
+<div class="mbanner" id="mbanner"></div>
 <div class="grid">
  <div class="card"><div class="mut">API</div><div class="big" id="api">—</div></div>
  <div class="card"><div class="mut">Online accounts</div><div class="big" id="on">—</div></div>
- <div class="card"><div class="mut">Total accounts</div><div class="big" id="tot">—</div></div>
+ <div class="card"><div class="mut">Custom URLs</div><div class="big" id="cust">—</div></div>
  <div class="card"><div class="mut">Active API keys</div><div class="big" id="keys">—</div></div>
 </div>
 <div class="card" style="padding:0"><div id="list"></div></div>
@@ -2971,8 +3420,11 @@ const S=s=>document.getElementById(s);
 async function load(){
  try{const d=await (await fetch('/status')).json();
   S('sub').textContent='Developer '+d.developer+' · updated '+new Date().toLocaleTimeString();
-  S('api').innerHTML='<span class="dot '+(d.api_online?'on':'off')+'"></span>'+(d.api_online?'Online':'Offline');
-  S('on').textContent=d.online_accounts;S('tot').textContent=d.total_accounts;
+  const mb=S('mbanner');
+  if(d.maintenance_mode){mb.style.display='block';mb.textContent='🛠️ Maintenance Mode ON: '+(d.maintenance_msg||'API under maintenance');}
+  else{mb.style.display='none';}
+  S('api').innerHTML='<span class="dot '+(d.maintenance_mode?'pau':(d.api_online?'on':'off'))+'"></span>'+(d.maintenance_mode?'Maintenance':(d.api_online?'Online':'Offline'));
+  S('on').textContent=d.online_accounts;S('cust').textContent=d.custom_urls||0;
   S('keys').textContent=d.active_api_keys;
   S('list').innerHTML=d.accounts.length?d.accounts.map(a=>{
    const c=a.status==='active'?'on':(a.status==='paused'||a.status==='connecting'?'pau':'off');
@@ -2991,22 +3443,74 @@ def home():
     return render_template_string(HOME_HTML)
 
 
-# ==================== BYPASS ROUTE ====================
+# ==================== BYPASS ROUTE & CLEAN JSON SCHEMA ====================
 
-def _single_bypass_payload(original, bypassed, source, response_ms, account, module):
-    return {
+def _clean_bypass_response(
+    *,
+    original,
+    bypassed,
+    source,
+    response_ms,
+    account,
+    module,
+    links=None,
+    file_info=None,
+    batch=None,
+    custom_rule=None,
+):
+    """Consistent, clean JSON payload for every successful /bypass response."""
+    clean_links = {"original": original, "bypassed": bypassed}
+    if isinstance(links, dict):
+        for k, v in links.items():
+            if v is not None and k not in ("original", "bypassed"):
+                clean_links[k] = v
+
+    payload = {
         "status":      True,
         "developer":   DEVELOPER,
-        "response_ms": response_ms,
+        "response_ms": f"{int(max(0, response_ms))}ms",
         "source":      source,
         "module":      module,
         "account":     account,
         "url":         bypassed,
-        "links":       {
-            "original": original,
-            "bypassed": bypassed,
-        },
+        "links":       clean_links,
     }
+    if file_info:
+        payload["file"] = file_info
+    if custom_rule:
+        payload["custom_rule"] = {
+            "id": custom_rule.get("id"),
+            "label": custom_rule.get("label"),
+        }
+    if batch and len(batch) > 1:
+        payload["batch"] = batch
+    return payload
+
+
+def _clean_error_response(message, http_status=400, response_ms=None, **extra):
+    payload = {
+        "status":    False,
+        "developer": DEVELOPER,
+        "message":   message,
+    }
+    if response_ms is not None:
+        payload["response_ms"] = f"{int(max(0, response_ms))}ms"
+    for k, v in extra.items():
+        if v is not None:
+            payload[k] = v
+    return jsonify(payload), http_status
+
+
+def _check_maintenance_block():
+    maint = get_maintenance_snapshot()
+    if maint.get("enabled"):
+        return {
+            "status": False,
+            "developer": DEVELOPER,
+            "maintenance_mode": True,
+            "message": maint.get("message") or "API is currently under maintenance",
+        }, 503
+    return None, None
 
 
 def _run_async_bypass(job_id, link, used_key=None):
@@ -3028,7 +3532,11 @@ def _run_async_bypass(job_id, link, used_key=None):
             final_status = "success" if payload.get("status") is True else "failed"
         else:
             final_status = "failed"
-            payload = {"status": False, "message": "Resolver returned an invalid response"}
+            payload = {
+                "status": False,
+                "developer": DEVELOPER,
+                "message": "Resolver returned an invalid response",
+            }
         _flow_update(
             job_id,
             final_status,
@@ -3043,11 +3551,25 @@ def _run_async_bypass(job_id, link, used_key=None):
         logging.exception("Async bypass job failed")
         if used_key:
             record_api_key_usage(used_key, False)
-        _flow_update(job_id, "failed", f"Bypass flow crashed: {exc}")
+        _flow_update(
+            job_id,
+            "failed",
+            f"Bypass flow crashed: {exc}",
+            result={
+                "status": False,
+                "developer": DEVELOPER,
+                "message": f"Bypass flow crashed: {exc}",
+            },
+            http_status=500,
+        )
 
 
 @app.route('/bypass/async', methods=['GET', 'POST'])
 def bypass_async():
+    m_payload, m_code = _check_maintenance_block()
+    if m_payload:
+        return jsonify(m_payload), m_code
+
     ok_key, provided_key, err_payload, err_code, extra_headers = validate_request_api_key(consume_quota=True)
     if not ok_key:
         resp = jsonify(err_payload)
@@ -3064,11 +3586,7 @@ def bypass_async():
     if not link:
         if provided_key:
             record_api_key_usage(provided_key, False)
-        return jsonify({
-            "status": False,
-            "developer": DEVELOPER,
-            "message": "Missing 'link' parameter",
-        }), 400
+        return _clean_error_response("Missing 'link' parameter", 400)
     if not link.startswith(("http://", "https://")):
         link = "https://" + link
 
@@ -3128,6 +3646,13 @@ def bypass_status(job_id):
 
 @app.route('/bypass', methods=['GET', 'POST'])
 def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
+    t0 = time.time()
+
+    if not _skip_key_check:
+        m_payload, m_code = _check_maintenance_block()
+        if m_payload:
+            return jsonify(m_payload), m_code
+
     if _skip_key_check:
         provided_key = _key_for_stats
     else:
@@ -3150,44 +3675,65 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
     if not link:
         if provided_key:
             record_api_key_usage(provided_key, False)
-        return jsonify({"status": False, "developer": DEVELOPER, "message": "Missing 'link' parameter"}), 400
+        return _clean_error_response("Missing 'link' parameter", 400)
     if not link.startswith(('http://', 'https://')):
         link = 'https://' + link
+
     job_id = request.headers.get("X-Bypass-Job-Id")
     _flow_update(job_id, "processing", "Link received; starting bypass flow", link=link)
     _trace("REQUEST", f"start {link}")
 
-    t0 = time.time()
+    # ── 1) Custom URL Override check ──────────────────────────────────
+    custom_rule = match_custom_bypass(link)
+    if custom_rule:
+        dst_url = custom_rule["bypassed_url"]
+        ms = (time.time() - t0) * 1000
+        if provided_key:
+            record_api_key_usage(provided_key, True)
+        _flow_update(job_id, "success", "Bypassed using custom URL rule", source="custom_url", url=dst_url)
+        return jsonify(_clean_bypass_response(
+            original=link,
+            bypassed=dst_url,
+            source="custom_url",
+            response_ms=ms,
+            account="admin_custom",
+            module="custom_url_override",
+            custom_rule=custom_rule,
+        ))
+
+    # ── 2) Alex API + Alex Bot race for URLKing / MonteOlympus ────────
     if _should_use_alex(link):
         _flow_update(job_id, "processing", "Checking Alex resolver")
         alex_winner, alex_error = alex_race(link)
         if alex_winner:
             result_url = alex_winner["url"]
             extra = alex_winner.get("extra", {})
+            ms = (time.time() - t0) * 1000
             if provided_key:
                 record_api_key_usage(provided_key, True)
             _flow_update(job_id, "success", "Bypass successful", source=alex_winner["source"], url=result_url)
-            return jsonify(_single_bypass_payload(
+            return jsonify(_clean_bypass_response(
                 original=link,
                 bypassed=result_url,
                 source=alex_winner["source"],
-                response_ms=f"{int((time.time() - t0) * 1000)}ms",
+                response_ms=ms,
                 account=extra.get("account", "alex_api"),
                 module=extra.get("module", "alex_bot"),
             ))
         if alex_error:
             _flow_update(job_id, "processing", f"Alex resolver did not complete: {alex_error}; trying Telegram")
 
+    # ── 3) Account selection ──────────────────────────────────────────
     acc_id, acc_state = get_next_active()
     if not acc_state:
         if provided_key:
             record_api_key_usage(provided_key, False)
         _flow_update(job_id, "failed", "No active Telegram account is available")
-        return jsonify({
-            "status":    False,
-            "developer": DEVELOPER,
-            "message":   "No active Telegram accounts. Add via /admin.",
-        }), 503
+        return _clean_error_response(
+            "No active Telegram accounts. Add via /admin.",
+            503,
+            response_ms=(time.time() - t0) * 1000,
+        )
 
     req_id = secrets.token_hex(8)
     loop   = acc_state.get("loop")
@@ -3211,11 +3757,11 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
         if provided_key:
             record_api_key_usage(provided_key, False)
         _flow_update(job_id, "failed", "All bypass bots are disabled")
-        return jsonify({
-            "status":    False,
-            "developer": DEVELOPER,
-            "message":   "All bots are disabled — enable at least one in /admin",
-        }), 503
+        return _clean_error_response(
+            "All bots are disabled — enable at least one in /admin",
+            503,
+            response_ms=(time.time() - t0) * 1000,
+        )
 
     req_entry = {
         "link":         link,
@@ -3277,11 +3823,11 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
                 accounts[acc_id]["pending"].pop(req_id, None)
             if provided_key:
                 record_api_key_usage(provided_key, False)
-            return jsonify({
-                "status":    False,
-                "developer": DEVELOPER,
-                "message":   f"Failed to send to {primary}: {e}",
-            }), 500
+            return _clean_error_response(
+                f"Failed to send to {primary}: {e}",
+                500,
+                response_ms=(time.time() - t0) * 1000,
+            )
     else:
         _flow_update(job_id, "processing", "Sent link to enabled bypass bots; waiting for the first reply")
         async def _send_all():
@@ -3300,11 +3846,11 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
                 accounts[acc_id]["pending"].pop(req_id, None)
             if provided_key:
                 record_api_key_usage(provided_key, False)
-            return jsonify({
-                "status":    False,
-                "developer": DEVELOPER,
-                "message":   f"Failed to send: {e}",
-            }), 500
+            return _clean_error_response(
+                f"Failed to send: {e}",
+                500,
+                response_ms=(time.time() - t0) * 1000,
+            )
 
     active_bots = sum([use_dzhq, use_nick])
     race_event  = threading.Event()
@@ -3449,7 +3995,7 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
                 if req_id in q:
                     q.remove(req_id)
 
-    ms  = int((time.time() - t0) * 1000)
+    ms  = (time.time() - t0) * 1000
     won = race_winner.get('source') is not None
 
     with accounts_lock:
@@ -3465,15 +4011,16 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
         record_api_key_usage(provided_key, won)
 
     if not won:
-        _flow_update(job_id, "failed", "All bypass bots failed or timed out", response_ms=f"{ms}ms")
-        return jsonify({
-            "status":      False,
-            "developer":   DEVELOPER,
-            "message":     "All bots failed to bypass",
-            "dzhq":        req_entry.get('dzhq_fail', 'no response'),
-            "nick":        req_entry.get('nick_fail',  'no response'),
-            "response_ms": f"{ms}ms",
-        }), 422
+        _flow_update(job_id, "failed", "All bypass bots failed or timed out", response_ms=f"{int(ms)}ms")
+        return _clean_error_response(
+            "All bots failed to bypass",
+            422,
+            response_ms=ms,
+            bots={
+                "dzhq": req_entry.get('dzhq_fail', 'no response'),
+                "nick": req_entry.get('nick_fail', 'no response'),
+            },
+        )
 
     source = race_winner['source']
     data   = race_winner['data']
@@ -3481,66 +4028,77 @@ def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
     _flow_update(job_id, "success", "Bypass successful", source=source)
 
     if source == "nick":
-        if isinstance(data.get("bypassed"), str) and data.get("bypassed"):
-            return jsonify(_single_bypass_payload(
-                original=data.get("original") or link,
-                bypassed=data["bypassed"],
-                source="nick",
-                response_ms=f"{ms}ms",
-                account=acct,
-                module="nick_bot",
-            ))
-
-        links = {}
-        if data.get('original'): links["original"] = data['original']
-        if data.get('bypassed'): links["bypassed"] = data['bypassed']
-        return jsonify({
-            "status":      True,
-            "developer":   DEVELOPER,
-            "response_ms": f"{ms}ms",
-            "source":      source,
-            "account":     acct,
-            "links":       links,
-        })
-
-    r = data[0]
-    if (
-        len(data) == 1
-        and isinstance(r.get("bypassed"), str)
-        and r.get("bypassed")
-        and not any(r.get(key) for key in ("instant_dl", "telegram", "direct"))
-    ):
-        return jsonify(_single_bypass_payload(
-            original=r.get("original") or link,
-            bypassed=r["bypassed"],
-            source="dzhq",
-            response_ms=f"{ms}ms",
+        byp = data.get("bypassed")
+        if isinstance(byp, list):
+            primary_url = byp[0] if byp else ""
+        else:
+            primary_url = byp or ""
+        if not primary_url:
+            return _clean_error_response("Nick bot returned empty link", 422, response_ms=ms)
+        extra_links = {}
+        if isinstance(byp, list) and len(byp) > 1:
+            extra_links["all_bypassed"] = byp
+        return jsonify(_clean_bypass_response(
+            original=data.get("original") or link,
+            bypassed=primary_url,
+            source="nick",
+            response_ms=ms,
             account=acct,
-            module="dzhq_bot",
+            module="nick_bot",
+            links=extra_links,
         ))
 
-    links = {}
-    if r.get('original'):    links["original"]   = r['original']
-    if r.get('bypassed'):    links["bypassed"]   = r['bypassed']
-    if r.get('instant_dl'):  links["instant_dl"] = r['instant_dl']
-    if r.get('telegram'):    links["telegram"]   = r['telegram']
-    if r.get('direct'):      links["direct"]     = r['direct']
+    r = data[0]
+    byp_field = r.get("bypassed")
+    if isinstance(byp_field, list):
+        primary_url = byp_field[0] if byp_field else ""
+    else:
+        primary_url = byp_field or ""
 
-    resp = {
-        "status":      True,
-        "developer":   DEVELOPER,
-        "response_ms": f"{ms}ms",
-        "source":      "dzhq",
-        "account":     acct,
-    }
+    extra_links = {}
+    if r.get('instant_dl'):
+        extra_links["instant_dl"] = r['instant_dl']
+        if not primary_url and isinstance(r['instant_dl'], str):
+            primary_url = r['instant_dl']
+        elif not primary_url and isinstance(r['instant_dl'], list) and r['instant_dl']:
+            primary_url = r['instant_dl'][0]
+    if r.get('telegram'):
+        extra_links["telegram"] = r['telegram']
+        if not primary_url and isinstance(r['telegram'], str):
+            primary_url = r['telegram']
+        elif not primary_url and isinstance(r['telegram'], list) and r['telegram']:
+            primary_url = r['telegram'][0]
+    if r.get('direct'):
+        extra_links["direct"] = r['direct']
+        if not primary_url and isinstance(r['direct'], str):
+            primary_url = r['direct']
+        elif not primary_url and isinstance(r['direct'], list) and r['direct']:
+            primary_url = r['direct'][0]
+    if isinstance(byp_field, list) and len(byp_field) > 1:
+        extra_links["all_bypassed"] = byp_field
+
+    if not primary_url:
+        return _clean_error_response("DZHQ bot returned no usable URL", 422, response_ms=ms)
+
+    file_info = None
     if r.get('file_name') or r.get('file_size'):
-        resp["file"] = {}
-        if r.get('file_name'): resp["file"]["name"] = r['file_name']
-        if r.get('file_size'): resp["file"]["size"] = r['file_size']
-    resp["links"] = links
-    if len(data) > 1:
-        resp["batch"] = data
-    return jsonify(resp)
+        file_info = {}
+        if r.get('file_name'):
+            file_info["name"] = r['file_name']
+        if r.get('file_size'):
+            file_info["size"] = r['file_size']
+
+    return jsonify(_clean_bypass_response(
+        original=r.get("original") or link,
+        bypassed=primary_url,
+        source="dzhq",
+        response_ms=ms,
+        account=acct,
+        module="dzhq_bot",
+        links=extra_links,
+        file_info=file_info,
+        batch=data,
+    ))
 
 
 # ==================== FLASK SERVER ====================
@@ -3550,6 +4108,16 @@ def run_flask():
 
 # ==================== STARTUP ====================
 if __name__ == '__main__':
+    try:
+        load_maintenance_from_file()
+    except Exception as e:
+        print(f"⚠️ Could not load maintenance state: {e}")
+
+    try:
+        load_custom_bypasses_from_file()
+    except Exception as e:
+        print(f"⚠️ Could not load custom bypasses: {e}")
+
     try:
         load_api_keys_from_file()
     except Exception as e:
@@ -3567,12 +4135,15 @@ if __name__ == '__main__':
 
     threading.Thread(target=run_flask, daemon=True).start()
 
+    maint_now = get_maintenance_snapshot()
     print(f"""
 {'='*58}
   ✅ RDX BYPASS API STARTED
   ⚡ Bypass:   http://localhost:{PORT}/bypass?link=URL
   📊 Admin:    http://localhost:{PORT}/admin
   🔑 Password: {ADMIN_PASSWORD}
+  🛠️ Maint:    {'⚠️ ON' if maint_now.get('enabled') else '✅ OFF'}
+  🔗 Custom:   {len(custom_bypasses)} rule(s)
   🤖 Bots:     DZHQ Group + Nick DM (2-way race)
   🅰️ Alex Bot: {'✅ ON — races Alex API' if bot_settings.get('alex_bot') else '❌ OFF'} ({ALEX_BOT})
   🔗 Alex API:  {'✅ Primary resolver enabled' if ALEX_BYPASS_API else '⚠️  Not configured'}
