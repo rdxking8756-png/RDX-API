@@ -1,42 +1,34 @@
 """
-Rdx DZHQ BYPASS API — MULTI-ACCOUNT + ADMIN PANEL + NICK BOT + ALEX API
+Rdx DZHQ BYPASS API — MULTI-ACCOUNT + ADMIN PANEL + API KEYS + RATE LIMITS + LIVE TESTER
 Developer: @itzrdxking
-Version: 2.0
+Version: 2.2
 
 Features:
 - Multi-account round-robin bypass
 - /admin panel (password: Deepak)
-- Add/Remove accounts
-- Update session string (no restart needed)
-- Pause/Resume per account or all
-- Live stats per account
-- NEVER CRASHES — even if default session fails!
-- PERSISTENCE FIX — accounts survive server restarts!
-- Nick_Bypass_Bot DM support (2-way race)
-- Alex Bypass API used as the primary URL resolver
-- Bot toggles (DZHQ / Nick / Alex on-off from admin panel)
-- DZHQ First Mode — DZHQ runs first; Nick only activates if DZHQ fails
+- API Key Manager (auto & manual key generation, days/expiry, per-minute & daily rate limits, pause/enable, extend, delete)
+- Live Status & Live Bypass Tester inside /admin
+- Add/Remove accounts & update session strings without restart
+- Pause/Resume per account or all + live stats per account
+- PERSISTENCE — accounts & API keys survive server restarts
+- Nick_Bypass_Bot DM support + DZHQ Group + Alex Bypass API/Bot race
+- Bot toggles & modes (Parallel / DZHQ First / Nick First / Random Mode)
 
 HOW TO RUN:
-  python bot.py
-  (packages install automatically on first run)
-
-SETUP:
-  Open /admin to add Telegram accounts if Telegram fallback is needed.
+  python bypassapisrc.py
 
 BYPASS:
-  GET /bypass?link=YOUR_LINK
+  GET /bypass?link=YOUR_LINK&api_key=YOUR_KEY
 """
 
 # ══════════════════════════════════════════════════════════════
 #  SETUP — loads .env automatically
 # ══════════════════════════════════════════════════════════════
-import sys, os, subprocess
+import os
 
 def _load_dotenv(path=".env"):
     """Load key=value pairs from .env file into os.environ."""
     if not os.path.exists(path):
-        # Create .env.example for the user
         example = ".env.example"
         if not os.path.exists(example):
             with open(example, "w") as f:
@@ -55,24 +47,23 @@ def _load_dotenv(path=".env"):
                 continue
             k, _, v = line.partition("=")
             k = k.strip(); v = v.strip().strip('"').strip("'")
-            if k and k not in os.environ:   # don't override existing env vars
+            if k and k not in os.environ:
                 os.environ[k] = v
     print(f"✅ Loaded {path}\n")
 
 _load_dotenv()
 # ══════════════════════════════════════════════════════════════
 
-from flask import Flask, request, jsonify, session as flask_session, redirect, render_template_string, send_file
+from flask import Flask, request, jsonify, session as flask_session, redirect, render_template_string
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.network.connection.tcpabridged import ConnectionTcpAbridged
-from telethon.tl.types import MessageEntityTextUrl, MessageEntityUrl
+from telethon.tl.types import MessageEntityUrl
 import asyncio
 import threading
 import time
 import re
 import logging
-import os
 import secrets
 import json as _json
 import uuid
@@ -80,11 +71,12 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timezone, timedelta
 from functools import wraps
 
 # ==================== CONFIG ====================
-ADMIN_PASSWORD  = 'Deepak'
+ADMIN_PASSWORD  = os.environ.get("ADMIN_PASSWORD", "Deepak")
 
 # Group 1 — DZHQ
 DZHQ_BOT        = "@DZHQ_BypassBot"
@@ -103,7 +95,8 @@ SECRET_KEY      = (
     or os.environ.get("SESSION_SECRET")
     or secrets.token_hex(32)
 )
-ACCOUNTS_FILE   = "accounts_data.json"
+ACCOUNTS_FILE   = os.environ.get("ACCOUNTS_FILE", "accounts_data.json")
+API_KEYS_FILE   = os.environ.get("API_KEYS_FILE", "api_keys.json")
 
 # Alex API is only used for the two supported short-link domains.
 ALEX_BYPASS_API = os.environ.get(
@@ -113,10 +106,7 @@ ALEX_BYPASS_API = os.environ.get(
 ALEX_TIMEOUT_SEC = float(os.environ.get("ALEX_TIMEOUT_SEC", "20"))
 ALEX_ALLOWED_HOST_PARTS = ("urlking", "monteolympus")
 ALEX_BOT_TIMEOUT_SEC = float(os.environ.get("ALEX_BOT_TIMEOUT_SEC", "75"))
-# Only silence triggers this timeout. Progress/loading messages refresh it.
 BYPASS_IDLE_TIMEOUT_SEC = float(os.environ.get("BYPASS_IDLE_TIMEOUT_SEC", "30"))
-# A non-positive per-bot timeout must never turn an HTTP request into an
-# unbounded wait. These caps are only used when a bot/API does not answer.
 ALEX_RACE_MAX_TIMEOUT_SEC = max(
     30.0, float(os.environ.get("ALEX_RACE_MAX_TIMEOUT_SEC", "90"))
 )
@@ -130,13 +120,333 @@ def _trace(label, message):
         print(f"[TRACE][{label}] {message}", flush=True)
 
 # ── Bot toggle settings ────────────────────────────────────────────────────────
-# Set to False to disable a bot entirely (it won't be sent to or waited on)
-bot_settings        = {"dzhq": True, "nick": True, "dzhq_first": False,
-                       "nick_first": False, "random_mode": False, "alex_bot": True}
+bot_settings = {
+    "dzhq": True,
+    "nick": True,
+    "dzhq_first": False,
+    "nick_first": False,
+    "random_mode": False,
+    "alex_bot": True,
+}
+
+# ── API Key settings & store ───────────────────────────────────────────────────
+api_key_settings = {
+    "require_api_key": False,
+}
+api_keys = {}
+api_keys_lock = threading.Lock()
+_key_minute_hits = {}  # key_str -> deque of monotonic timestamps
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _today_utc_str():
+    return _utcnow().strftime("%Y-%m-%d")
+
+
+def _seconds_until_next_utc_day():
+    now = _utcnow()
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, int((tomorrow - now).total_seconds()))
+
+
+def _parse_iso(ts_str):
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _sync_key_counters_locked(entry, now_mono=None):
+    """Refresh daily rollover & prune >60s entries while holding api_keys_lock."""
+    today = _today_utc_str()
+    if entry.get("daily_date") != today:
+        entry["daily_date"] = today
+        entry["daily_used"] = 0
+
+    k = entry["key"]
+    dq = _key_minute_hits.get(k)
+    if dq is None:
+        dq = deque()
+        _key_minute_hits[k] = dq
+    if now_mono is None:
+        now_mono = time.monotonic()
+    cutoff = now_mono - 60.0
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
+    return len(dq), int(entry.get("daily_used", 0))
+
+
+def _decorate_key(entry):
+    now = _utcnow()
+    exp_dt = _parse_iso(entry.get("expires_at"))
+    is_expired = bool(exp_dt and now >= exp_dt)
+    remaining_days = None
+    if exp_dt:
+        rem_sec = max(0.0, (exp_dt - now).total_seconds())
+        remaining_days = round(rem_sec / 86400.0, 2)
+    enabled = bool(entry.get("enabled", True))
+    if not enabled:
+        computed_status = "disabled"
+    elif is_expired:
+        computed_status = "expired"
+    else:
+        computed_status = "active"
+
+    minute_used, daily_used = _sync_key_counters_locked(entry)
+    rpm_limit = int(entry.get("rpm_limit") or 0)
+    daily_limit = int(entry.get("daily_limit") or 0)
+
+    out = dict(entry)
+    out["rpm_limit"] = rpm_limit
+    out["daily_limit"] = daily_limit
+    out["minute_used"] = minute_used
+    out["daily_used"] = daily_used
+    out["expired"] = is_expired
+    out["remaining_days"] = remaining_days
+    out["computed_status"] = computed_status
+    out["valid_now"] = (computed_status == "active")
+    return out
+
+
+def save_api_keys_to_file():
+    try:
+        with api_keys_lock:
+            payload = {
+                "require_api_key": bool(api_key_settings.get("require_api_key", False)),
+                "keys": list(api_keys.values()),
+            }
+        with open(API_KEYS_FILE, "w") as f:
+            _json.dump(payload, f, indent=2)
+    except Exception as e:
+        print(f"⚠️ Could not save API keys: {e}")
+
+
+def load_api_keys_from_file():
+    if not os.path.exists(API_KEYS_FILE):
+        return
+    try:
+        with open(API_KEYS_FILE, "r") as f:
+            raw = _json.load(f)
+        if isinstance(raw, dict):
+            req_flag = bool(raw.get("require_api_key", False))
+            items = raw.get("keys", [])
+        elif isinstance(raw, list):
+            req_flag = False
+            items = raw
+        else:
+            return
+        today = _today_utc_str()
+        with api_keys_lock:
+            api_key_settings["require_api_key"] = req_flag
+            api_keys.clear()
+            for item in items:
+                k = str(item.get("key", "")).strip()
+                if not k:
+                    continue
+                saved_date = str(item.get("daily_date") or today)
+                saved_daily = int(item.get("daily_used", 0)) if saved_date == today else 0
+                api_keys[k] = {
+                    "key": k,
+                    "label": str(item.get("label") or "API Key").strip(),
+                    "mode": str(item.get("mode") or "auto").strip(),
+                    "days": item.get("days"),
+                    "rpm_limit": max(0, int(item.get("rpm_limit") or 0)),
+                    "daily_limit": max(0, int(item.get("daily_limit") or 0)),
+                    "daily_date": today,
+                    "daily_used": saved_daily,
+                    "created_at": item.get("created_at") or _utcnow().isoformat(),
+                    "expires_at": item.get("expires_at"),
+                    "enabled": bool(item.get("enabled", True)),
+                    "usage_count": int(item.get("usage_count", 0)),
+                    "success_count": int(item.get("success_count", 0)),
+                    "fail_count": int(item.get("fail_count", 0)),
+                    "last_used": item.get("last_used"),
+                }
+        print(f"🔑 Loaded {len(api_keys)} API keys from {API_KEYS_FILE}")
+    except Exception as e:
+        print(f"⚠️ Could not load API keys file: {e}")
+
+
+def _to_nonneg_int(val, default=0):
+    try:
+        if val is None or str(val).strip() == "":
+            return default
+        n = int(val)
+        return n if n >= 0 else 0
+    except (ValueError, TypeError):
+        return default
+
+
+def create_api_key_record(custom_key="", days=30, label="Client Key", rpm_limit=0, daily_limit=0):
+    clean_custom = re.sub(r"\s+", "", str(custom_key or "").strip())
+    if clean_custom:
+        key_str = clean_custom
+        mode = "manual"
+    else:
+        key_str = "rdx_" + secrets.token_hex(12)
+        mode = "auto"
+
+    days_val = _to_nonneg_int(days, default=30)
+    rpm_val = _to_nonneg_int(rpm_limit, default=0)
+    daily_val = _to_nonneg_int(daily_limit, default=0)
+
+    now = _utcnow()
+    expires_at = (now + timedelta(days=days_val)).isoformat() if days_val > 0 else None
+    record = {
+        "key": key_str,
+        "label": (str(label or "").strip() or ("Manual Key" if mode == "manual" else "Auto Key")),
+        "mode": mode,
+        "days": days_val,
+        "rpm_limit": rpm_val,
+        "daily_limit": daily_val,
+        "daily_date": _today_utc_str(),
+        "daily_used": 0,
+        "created_at": now.isoformat(),
+        "expires_at": expires_at,
+        "enabled": True,
+        "usage_count": 0,
+        "success_count": 0,
+        "fail_count": 0,
+        "last_used": None,
+    }
+    with api_keys_lock:
+        if key_str in api_keys:
+            return None, "API key already exists"
+        api_keys[key_str] = record
+        dec = _decorate_key(record)
+    save_api_keys_to_file()
+    return dec, None
+
+
+def _extract_request_api_key():
+    q_key = (request.args.get("api_key") or request.args.get("key") or "").strip()
+    if q_key:
+        return q_key
+    h_key = (request.headers.get("X-API-Key") or request.headers.get("x-api-key") or "").strip()
+    if h_key:
+        return h_key
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    if request.is_json:
+        body = request.get_json(silent=True) or {}
+        b_key = str(body.get("api_key") or body.get("key") or "").strip()
+        if b_key:
+            return b_key
+    return ""
+
+
+def validate_request_api_key(consume_quota=True):
+    """
+    Validate key existence, enabled state, expiry, and per-minute / daily limits.
+    Returns (valid: bool, key_str_or_None, error_payload_or_None, http_status, extra_headers).
+    """
+    provided = _extract_request_api_key()
+    now_mono = time.monotonic()
+    dirty_daily = False
+
+    with api_keys_lock:
+        required = bool(api_key_settings.get("require_api_key", False))
+        rec = api_keys.get(provided) if provided else None
+
+        if not provided:
+            if required:
+                return False, None, {
+                    "status": False,
+                    "developer": DEVELOPER,
+                    "message": "API key required. Pass ?api_key=YOUR_KEY or X-API-Key header.",
+                }, 401, {}
+            return True, None, None, 200, {}
+
+        if not rec:
+            return False, provided, {
+                "status": False,
+                "developer": DEVELOPER,
+                "message": "Invalid API key",
+            }, 403, {}
+
+        dec = _decorate_key(rec)
+        if not dec["enabled"]:
+            return False, provided, {
+                "status": False,
+                "developer": DEVELOPER,
+                "message": "API key is disabled",
+            }, 403, {}
+
+        if dec["expired"]:
+            return False, provided, {
+                "status": False,
+                "developer": DEVELOPER,
+                "message": "API key has expired",
+                "expired_at": dec["expires_at"],
+            }, 403, {}
+
+        rpm_limit = dec["rpm_limit"]
+        daily_limit = dec["daily_limit"]
+        minute_used = dec["minute_used"]
+        daily_used = dec["daily_used"]
+
+        if rpm_limit > 0 and minute_used >= rpm_limit:
+            dq = _key_minute_hits.get(provided)
+            retry_after = max(1, int(60.0 - (now_mono - dq[0])) + 1) if dq else 60
+            return False, provided, {
+                "status": False,
+                "developer": DEVELOPER,
+                "message": f"Per-minute rate limit exceeded ({rpm_limit} requests/min)",
+                "limit_type": "per_minute",
+                "limit": rpm_limit,
+                "used": minute_used,
+                "retry_after_sec": retry_after,
+            }, 429, {"Retry-After": str(retry_after)}
+
+        if daily_limit > 0 and daily_used >= daily_limit:
+            retry_after = _seconds_until_next_utc_day()
+            return False, provided, {
+                "status": False,
+                "developer": DEVELOPER,
+                "message": f"Daily request limit exceeded ({daily_limit} requests/day)",
+                "limit_type": "daily",
+                "limit": daily_limit,
+                "used": daily_used,
+                "retry_after_sec": retry_after,
+            }, 429, {"Retry-After": str(retry_after)}
+
+        if consume_quota:
+            _key_minute_hits.setdefault(provided, deque()).append(now_mono)
+            rec["daily_used"] = daily_used + 1
+            dirty_daily = True
+
+    if dirty_daily:
+        save_api_keys_to_file()
+
+    return True, provided, None, 200, {}
+
+
+def record_api_key_usage(key_str, success):
+    if not key_str:
+        return
+    with api_keys_lock:
+        rec = api_keys.get(key_str)
+        if not rec:
+            return
+        rec["usage_count"] = int(rec.get("usage_count", 0)) + 1
+        if success:
+            rec["success_count"] = int(rec.get("success_count", 0)) + 1
+        else:
+            rec["fail_count"] = int(rec.get("fail_count", 0)) + 1
+        rec["last_used"] = _utcnow().isoformat()
+    save_api_keys_to_file()
+
 
 # ── Random Mode state ──────────────────────────────────────────────────────────
-# Random Mode: ek bot par lagataar N requests (random 3-10), phir doosre bot par
-# switch. Dono bots aapas me baari-baari kaam karte hain.
 RANDOM_BATCH_MIN = 3
 RANDOM_BATCH_MAX = 10
 _random_state = {"bot": None, "left": 0, "batch": 0}
@@ -159,24 +469,24 @@ def _random_pick_bot():
 
 def _random_status():
     with _random_lock:
-        return {"current": _random_state["bot"], "remaining": max(0, _random_state["left"]),
-                "batch": _random_state["batch"]}
+        return {
+            "current": _random_state["bot"],
+            "remaining": max(0, _random_state["left"]),
+            "batch": _random_state["batch"],
+        }
 
 def _set_exclusive_mode(mode):
     """Only one of dzhq_first / nick_first / random_mode can be ON at a time."""
     for m in ("dzhq_first", "nick_first", "random_mode"):
         bot_settings[m] = (m == mode)
 
-# Async requests are kept separate from the synchronous /bypass endpoint.  This
-# prevents a slow resolver (especially a Telegram bot) from making the caller's
-# HTTP request time out before the final Telegram message arrives.
+# Async job tracker
 _jobs = {}
 _jobs_lock = threading.Lock()
 _MAX_JOBS = 1000
 
 
 def _flow_update(job_id, status, message, **extra):
-    """Append a small, client-friendly status message to an async job."""
     if not job_id:
         return
     with _jobs_lock:
@@ -191,7 +501,6 @@ def _flow_update(job_id, status, message, **extra):
         event = {"status": status, "message": message, "at": job["updated_at"]}
         event.update(extra)
         job["flow"].append(event)
-        # Keep memory bounded even when a client never polls the job.
         if len(job["flow"]) > 50:
             del job["flow"][:-50]
 
@@ -220,7 +529,6 @@ def alex_bypass(link):
     )
 
     try:
-        # Never pass None here: urllib treats it as an unlimited network wait.
         api_timeout = (
             ALEX_TIMEOUT_SEC
             if ALEX_TIMEOUT_SEC > 0
@@ -343,35 +651,14 @@ def _make_acc_dict(acc_id, name, api_id, api_hash, session_string):
         "nick_bot_id":    None,
         "alex_bot_id":    None,
         "pending":        {},
-        "nick_dm_queue":  [],   # FIFO queue for Nick DM requests
+        "nick_dm_queue":  [],
         "nick_dm_lock":   threading.Lock(),
-        "alex_dm_queue":  [],   # FIFO queue for Alex bot DM requests
+        "alex_dm_queue":  [],
         "alex_dm_lock":   threading.Lock(),
         "username":       None,
         "first_name":     None,
     }
 
-
-# ==================== DEFAULT ACCOUNT ====================
-_default_loaded = False
-
-def load_default_account():
-    global _default_loaded
-    if _default_loaded:
-        return
-    _default_loaded = True
-    try:
-        API_ID = int(os.environ.get("TELEGRAM_API_ID", "30605082"))
-        API_HASH = os.environ.get("TELEGRAM_API_HASH", "8c8ea983caab6da3ca4ce1e901dba229").strip()
-        SESSION_STR = os.environ.get("TELEGRAM_SESSION", "1BVtsOIEBuzC73J_y33yll45vlL7EAqjQQh2PKd3CzYTywGTtZLrkzLHbjg5g-ZYnj1NCf09NsSk1DyATDJJTsZfE90atSwwJ0A1GNfrjGnJopL7gpS_2X71wwfiMDtMnl14CrcPQ1kgrDfkgiWl00VuJ65d7ovNYVGF5AoizmYOLbGOn7i6qs3nP7csi2U7T6dwDenqmofQz30RBc_qu_FC6XkNhbHDm2VmVChhyaRNmiOSnON0DQw6KjOvDaVo8i1JAWbmjs1aczRgMKhTOruthlhw7S2EuCwaZFgJVz8W8iHdrBT88mjinrft18h8AcZCrzS_FU7XPOPmY31jPBQa5Zho7Blo=").strip()
-        if SESSION_STR and API_ID and API_HASH:
-            try:
-                acc_id = _add_account_record("Johan", API_ID, API_HASH, SESSION_STR)
-                print(f"✅ Default account loaded: {acc_id}")
-            except Exception as e:
-                print(f"⚠️ Default account failed: {e}")
-    except Exception as e:
-        print(f"⚠️ Error loading default account: {e}")
 
 def _add_account_record(name, api_id, api_hash, session_string):
     acc_id = str(uuid.uuid4())[:8]
@@ -446,8 +733,6 @@ def parse_dzhq_message(text, entities, sent_link):
                 le = le if le != -1 else len(text)
                 anchor = _clean(text[off:off + (lng or 0)]) if lng else ''
                 line   = _clean(text[ls:le])
-                # Prefer the anchor text ("FSL Server", "Pixeldrain"…) so that
-                # multi-link lines don't all inherit the same line label.
                 if anchor and not anchor.startswith(('http://', 'https://')) \
                    and not re.fullmatch(r'(?i)[\s\*`\[\]\-–—:•]*((link|click|here|download|open|dl)[\s\*`\[\]\-–—:•]*)+', anchor):
                     label = anchor
@@ -456,7 +741,6 @@ def parse_dzhq_message(text, entities, sent_link):
                 ent_urls.append((label, url))
             else:
                 ent_urls.append((url, url))
-
 
     blocks = _RX_SEP.split(text)
     blocks = [b.strip() for b in blocks if b.strip()]
@@ -475,13 +759,11 @@ def parse_dzhq_message(text, entities, sent_link):
     return results
 
 
-# ==================== NICK BOT PARSER (DM mode) ====================
 def parse_nick_message(text, entities, sent_link):
     """Parse DM reply from Nick_Bypass_Bot"""
     if not text:
         return None
     stripped = text.strip()
-    # Skip intermediate messages
     if _RX_INTERMEDIATE.search(stripped) and len(stripped) < 100:
         return None
     if _RX_RATE.search(text):
@@ -500,7 +782,6 @@ def parse_nick_message(text, entities, sent_link):
         }
 
     urls_found = []
-    # Extract from entities first (most reliable)
     if entities:
         for ent in entities:
             off = getattr(ent, 'offset', None)
@@ -519,7 +800,6 @@ def parse_nick_message(text, entities, sent_link):
             if url not in urls_found:
                 urls_found.append(url)
 
-    # Fallback: plain text URL regex
     if not urls_found:
         for u in re.findall(r'https?://[^\s\n\)\]>"\']+', text):
             u = _clean(u)
@@ -601,7 +881,7 @@ def _parse_block(block, ent_urls, sent_link):
         return None
 
     def _flatten(lst):
-        if not lst:   return None
+        if not lst:       return None
         if len(lst) == 1: return lst[0]
         return lst
 
@@ -631,7 +911,7 @@ def make_dzhq_handler(acc_id):
                 u = (getattr(s, 'username', '') or '').lower()
                 if 'dzhq' not in u:
                     return
-            except:
+            except Exception:
                 return
 
         msg  = event.message
@@ -669,8 +949,6 @@ def make_dzhq_handler(acc_id):
         if status not in ('intermediate', 'rate_limit'):
             if tg:
                 async def _auto_click_delete(bot_msg, req_ref, acc):
-                    """Click the Delete inline button on DZHQ bot's result message.
-                    Only clicks if button is present — never deletes messages manually."""
                     try:
                         buttons = getattr(bot_msg, 'buttons', None)
                         clicked = False
@@ -703,23 +981,16 @@ def make_dzhq_handler(acc_id):
 
 
 def make_nick_dm_handler(acc_id):
-    """
-    Handler for Nick_Bypass_Bot private DMs.
-    - Nick is used as a Telegram fallback only; no captcha solver is used.
-    - If Nick sends the bypass result → signal the waiting thread
-    """
     async def on_dm(event):
         with accounts_lock:
             state = accounts.get(acc_id)
         if not state:
             return
 
-        # Never treat Alex bot DMs as Nick replies
         alex_bot_id_guard = state.get("alex_bot_id")
         if alex_bot_id_guard and event.sender_id == alex_bot_id_guard:
             return
 
-        # Only handle DMs from Nick bot
         nick_bot_id = state.get("nick_bot_id")
         if nick_bot_id:
             if event.sender_id != nick_bot_id:
@@ -731,18 +1002,14 @@ def make_nick_dm_handler(acc_id):
                 n = (getattr(s, 'first_name', '') or '').lower()
                 if 'nick' not in u and 'nick' not in n and 'bypass' not in u:
                     return
-            except:
+            except Exception:
                 return
 
         msg  = event.message
         text = (msg.text or msg.caption or '').strip()
-        tg   = state.get("client")
-
-        # Need at least some text to parse a bypass result
         if not text:
             return
 
-        # FIFO: pop oldest pending Nick DM request
         nick_lock = state.get("nick_dm_lock")
         if not nick_lock:
             return
@@ -751,7 +1018,7 @@ def make_nick_dm_handler(acc_id):
             queue = state.get("nick_dm_queue", [])
             if not queue:
                 return
-            req_id = queue[0]   # peek
+            req_id = queue[0]
 
         with accounts_lock:
             pending = state.get("pending", {})
@@ -777,9 +1044,8 @@ def make_nick_dm_handler(acc_id):
                     "raw": text[:500],
                 }
                 req['nick_event'].set()
-            return   # intermediate/rate_limit — keep waiting
+            return
 
-        # Got a real bypass result — pop from queue and signal
         with nick_lock:
             if queue and queue[0] == req_id:
                 queue.pop(0)
@@ -789,10 +1055,6 @@ def make_nick_dm_handler(acc_id):
     return on_dm
 
 
-
-# ==================== ALEX BOT PARSER (DM mode) ====================
-# Alex bot writes everything in small-caps unicode ("ʙʏᴩᴀꜱꜱᴇᴅ ʟɪɴᴋ"), so all
-# matching is done on a folded ASCII copy of the text.
 _SMALLCAPS_MAP = {
     'ᴀ':'a','ʙ':'b','ᴄ':'c','ᴅ':'d','ᴇ':'e','ꜰ':'f','ɢ':'g','ʜ':'h','ɪ':'i','ᴊ':'j',
     'ᴋ':'k','ʟ':'l','ᴍ':'m','ɴ':'n','ᴏ':'o','ᴩ':'p','ᴘ':'p','q':'q','ǫ':'q','ʀ':'r',
@@ -815,13 +1077,11 @@ _ALEX_SKIP_PARTS  = ("t.me/+", "t.me/alexmodz", "update", "join", "channel", "ap
 
 
 def parse_alex_message(text, entities, sent_link):
-    """Parse DM reply from the Alex Bypass Bot (new + edited messages)."""
     if not text:
         return None
     stripped = text.strip()
     folded   = _fold(stripped)
 
-    # Progress / animation frames — keep waiting
     if (
         _RX_ALEX_PROGRESS.search(folded)
         and not _RX_ALEX_BYPASSED.search(folded)
@@ -845,7 +1105,6 @@ def parse_alex_message(text, entities, sent_link):
             "raw": stripped[:300],
         }
 
-    # 1) Preferred: the explicit "BYPASSED LINK" section
     m = _RX_ALEX_BYPASSED.search(folded)
     if m:
         u = _clean(m.group(1))
@@ -856,8 +1115,6 @@ def parse_alex_message(text, entities, sent_link):
            and not any(k in u.lower() for k in _ALEX_SKIP_PARTS):
             return {"status": "ok", "original": orig or sent_link, "bypassed": u, "raw": stripped[:300]}
 
-
-    # 2) Fallback: reuse the generic DM parser (entities + plain URLs)
     r = parse_nick_message(text, entities, sent_link)
     if not r:
         return None
@@ -873,7 +1130,6 @@ def parse_alex_message(text, entities, sent_link):
 
 
 def _same_link(left, right):
-    """Compare links without treating a trailing slash as a different request."""
     if not left or not right:
         return False
     try:
@@ -899,7 +1155,6 @@ def _same_link(left, right):
 
 
 def make_alex_dm_handler(acc_id):
-    """Handler for @alexbypassbot private DMs."""
     async def on_dm(event):
         with accounts_lock:
             state = accounts.get(acc_id)
@@ -942,26 +1197,13 @@ def make_alex_dm_handler(acc_id):
                     queue.pop(0)
             return
 
-        # Alex edits its progress/result messages in the same DM. Ignore a
-        # message from an earlier request, otherwise a stale result can be
-        # accepted as the result for the next queued link.
         incoming_id = getattr(msg, "id", None)
         sent_id = req.get("alex_sent_id")
         if sent_id and incoming_id and incoming_id <= sent_id:
-            _trace(
-                "ALEX_BOT",
-                f"ignored stale message id={incoming_id} for {req['link']} "
-                f"(request message id={sent_id})",
-            )
             return
 
         r = parse_alex_message(text, msg.entities or [], req['link'])
         if r and r.get("original") and not _same_link(r["original"], req["link"]):
-            _trace(
-                "ALEX_BOT",
-                f"ignored mismatched result for {req['link']}: "
-                f"message original={r['original']}",
-            )
             return
         _trace("ALEX_BOT", f"received for {req['link']}: text={text[:500]!r} parsed={r}")
         req["last_alex_ts"] = time.time()
@@ -980,7 +1222,7 @@ def make_alex_dm_handler(acc_id):
                     "raw": text[:500],
                 }
                 req['alex_bot_event'].set()
-            return   # intermediate message — keep waiting
+            return
 
         with alex_lock:
             if queue and queue[0] == req_id:
@@ -1016,25 +1258,22 @@ async def _run_account(acc_id):
         if not await tg.is_user_authorized():
             raise Exception("Session invalid / expired")
 
-        # Resolve DZHQ bot ID
         try:
             ent = await tg.get_entity(DZHQ_BOT)
             with accounts_lock:
                 accounts[acc_id]['dzhq_bot_id'] = ent.id
-        except:
+        except Exception:
             pass
 
-        # Resolve Nick bot ID
         try:
             ent3 = await tg.get_entity(NICK_BOT)
             with accounts_lock:
                 accounts[acc_id]['nick_bot_id'] = ent3.id
             nick_id = ent3.id
-        except:
+        except Exception:
             nick_id = None
             print(f"[Acc {acc_id}] ⚠️ Could not resolve {NICK_BOT}")
 
-        # Resolve Alex bot ID
         try:
             ent4 = await tg.get_entity(ALEX_BOT)
             with accounts_lock:
@@ -1044,13 +1283,10 @@ async def _run_account(acc_id):
             alex_id = None
             print(f"[Acc {acc_id}] ⚠️ Could not resolve {ALEX_BOT}")
 
-        # Group handlers (DZHQ edits its message too)
         dzhq_h = make_dzhq_handler(acc_id)
         tg.add_event_handler(dzhq_h, events.NewMessage(chats=DZHQ_GROUP))
         tg.add_event_handler(dzhq_h, events.MessageEdited(chats=DZHQ_GROUP))
 
-        # Alex bot DM handler — Alex EDITS the progress message into the result,
-        # so MessageEdited must be handled as well.
         alex_h = make_alex_dm_handler(acc_id)
         if alex_id:
             tg.add_event_handler(alex_h, events.NewMessage(from_users=alex_id, incoming=True, func=lambda e: e.is_private))
@@ -1059,39 +1295,20 @@ async def _run_account(acc_id):
             tg.add_event_handler(alex_h, events.NewMessage(incoming=True, func=lambda e: e.is_private))
             tg.add_event_handler(alex_h, events.MessageEdited(incoming=True, func=lambda e: e.is_private))
 
-
-        # Nick DM handler — listen for private messages from Nick bot
+        nick_h = make_nick_dm_handler(acc_id)
         if nick_id:
-            nick_h = make_nick_dm_handler(acc_id)
-            # Nick can first send a loading message and then edit that same
-            # message into the final result/error.  Listening only for
-            # NewMessage leaves the request waiting until it times out.
-            tg.add_event_handler(
-                nick_h,
-                events.NewMessage(from_users=nick_id, incoming=True, func=lambda e: e.is_private)
-            )
-            tg.add_event_handler(
-                nick_h,
-                events.MessageEdited(from_users=nick_id, incoming=True, func=lambda e: e.is_private)
-            )
+            tg.add_event_handler(nick_h, events.NewMessage(from_users=nick_id, incoming=True, func=lambda e: e.is_private))
+            tg.add_event_handler(nick_h, events.MessageEdited(from_users=nick_id, incoming=True, func=lambda e: e.is_private))
         else:
-            # Fallback: listen to all private incoming and filter by username
-            nick_h = make_nick_dm_handler(acc_id)
-            tg.add_event_handler(
-                nick_h,
-                events.NewMessage(incoming=True, func=lambda e: e.is_private)
-            )
-            tg.add_event_handler(
-                nick_h,
-                events.MessageEdited(incoming=True, func=lambda e: e.is_private)
-            )
+            tg.add_event_handler(nick_h, events.NewMessage(incoming=True, func=lambda e: e.is_private))
+            tg.add_event_handler(nick_h, events.MessageEdited(incoming=True, func=lambda e: e.is_private))
 
         me = await tg.get_me()
         with accounts_lock:
             accounts[acc_id].update({
-                "status":     "active",
-                "username":   getattr(me, 'username', None),
-                "first_name": getattr(me, 'first_name', None),
+                "status":        "active",
+                "username":      getattr(me, 'username', None),
+                "first_name":    getattr(me, 'first_name', None),
                 "error_message": None,
             })
         print(f"[Acc {acc_id}] ✅ {me.first_name} (@{me.username})")
@@ -1132,7 +1349,7 @@ def _stop_account(acc_id):
     if tg and loop and loop.is_running():
         try:
             asyncio.run_coroutine_threadsafe(tg.disconnect(), loop).result(timeout=5)
-        except:
+        except Exception:
             pass
 
 
@@ -1149,13 +1366,8 @@ def get_next_active():
     return active[idx]
 
 
-
 # ==================== ALEX API + ALEX BOT RACE ====================
 def alex_race(link):
-    """
-    Race the Alex HTTP API against @alexbypassbot (Telegram DM).
-    Whichever answers first wins. Returns (winner_dict|None, error_str|None).
-    """
     use_bot = bot_settings.get("alex_bot", True)
 
     race_event  = threading.Event()
@@ -1182,7 +1394,6 @@ def alex_race(link):
             winner['extra']  = extra or {}
             race_event.set()
 
-    # ── Racer 1: Alex HTTP API ────────────────────────────────────────
     def _api_racer():
         res, err = alex_bypass(link)
         if res:
@@ -1199,7 +1410,6 @@ def alex_race(link):
 
     threads = [threading.Thread(target=_api_racer, daemon=True)]
 
-    # ── Racer 2: @alexbypassbot DM ────────────────────────────────────
     acc_id = None
     req_id = None
     req_entry = None
@@ -1276,8 +1486,6 @@ def alex_race(link):
     for t in threads:
         t.start()
 
-    # Racers use idle deadlines, but the caller still needs an absolute safety
-    # cap if a worker crashes before it records an error.
     configured = [
         value
         for value in (ALEX_TIMEOUT_SEC, ALEX_BOT_TIMEOUT_SEC, BYPASS_IDLE_TIMEOUT_SEC)
@@ -1292,7 +1500,6 @@ def alex_race(link):
         with errors_lock:
             errors.setdefault("race", "Alex resolver timed out")
 
-    # Cleanup the Alex DM queue entry
     if acc_id and req_id:
         with accounts_lock:
             if acc_id in accounts:
@@ -1335,7 +1542,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Rdx Admin Panel</title>
+<title>Rdx Admin & API Control Panel</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1381,16 +1588,16 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .btn-logout { display:flex; align-items:center; gap:.75rem; padding:.65rem .875rem; border-radius:.625rem; color:var(--red); font-size:.85rem; font-weight:500; cursor:pointer; transition:all .15s; border:none; background:none; width:100%; }
   .btn-logout:hover { background:rgba(239,68,68,0.1); }
   .main { flex:1; overflow-y:auto; background:var(--bg); position:relative; z-index:5; }
-  .page { display:none; padding:2rem; max-width:1200px; }
+  .page { display:none; padding:2rem; max-width:1280px; }
   .page.active { display:block; }
   .page-header { margin-bottom:2rem; }
   .page-title { font-size:1.75rem; font-weight:900; text-transform:uppercase; letter-spacing:.08em; background:linear-gradient(90deg,var(--violet),var(--cyan),var(--pink)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; animation:grad 6s ease infinite; background-size:200%; }
   .page-sub { color:var(--muted); font-family:'JetBrains Mono',monospace; font-size:.75rem; letter-spacing:.1em; margin-top:.25rem; }
   .glass { background:var(--card); border:1px solid var(--card-border); backdrop-filter:blur(12px); border-radius:1rem; }
-  .stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:1rem; margin-bottom:2rem; }
+  .stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:1rem; margin-bottom:2rem; }
   .stat-card { padding:1.25rem; position:relative; overflow:hidden; }
   .stat-card-icon { font-size:1.5rem; margin-bottom:.75rem; }
-  .stat-card-value { font-size:2rem; font-weight:900; margin-bottom:.25rem; }
+  .stat-card-value { font-size:1.85rem; font-weight:900; margin-bottom:.25rem; }
   .stat-card-label { font-size:.7rem; color:var(--muted); font-family:'JetBrains Mono',monospace; text-transform:uppercase; letter-spacing:.1em; }
   .badge { display:inline-flex; align-items:center; gap:.35rem; padding:.25rem .625rem; border-radius:.375rem; font-size:.7rem; font-weight:700; font-family:'JetBrains Mono',monospace; text-transform:uppercase; letter-spacing:.08em; border:1px solid transparent; }
   .badge-active { background:rgba(34,197,94,.12); color:var(--green); border-color:rgba(34,197,94,.25); }
@@ -1406,12 +1613,12 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   @keyframes spin { to{transform:rotate(360deg)} }
   .table-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; }
-  th { padding:.875rem 1.25rem; text-align:left; font-size:.7rem; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.1em; font-family:'JetBrains Mono',monospace; border-bottom:1px solid var(--border); background:rgba(255,255,255,.02); }
-  td { padding:.875rem 1.25rem; font-size:.85rem; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:middle; }
+  th { padding:.875rem 1.05rem; text-align:left; font-size:.68rem; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.1em; font-family:'JetBrains Mono',monospace; border-bottom:1px solid var(--border); background:rgba(255,255,255,.02); }
+  td { padding:.875rem 1.05rem; font-size:.83rem; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:middle; }
   tr:last-child td { border-bottom:none; }
   tr:hover td { background:rgba(255,255,255,.02); }
-  .btn { display:inline-flex; align-items:center; gap:.4rem; padding:.4rem .75rem; border-radius:.5rem; font-size:.78rem; font-weight:600; cursor:pointer; transition:all .15s; border:1px solid transparent; font-family:inherit; }
-  .btn-sm { padding:.3rem .6rem; font-size:.72rem; }
+  .btn { display:inline-flex; align-items:center; gap:.4rem; padding:.42rem .78rem; border-radius:.5rem; font-size:.78rem; font-weight:600; cursor:pointer; transition:all .15s; border:1px solid transparent; font-family:inherit; }
+  .btn-sm { padding:.28rem .55rem; font-size:.71rem; }
   .btn-violet { background:rgba(139,92,246,.15); color:var(--violet); border-color:rgba(139,92,246,.3); }
   .btn-violet:hover { background:rgba(139,92,246,.25); }
   .btn-cyan { background:rgba(6,182,212,.15); color:var(--cyan); border-color:rgba(6,182,212,.3); }
@@ -1422,18 +1629,17 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .btn-amber:hover { background:rgba(245,158,11,.25); }
   .btn-red { background:rgba(239,68,68,.15); color:var(--red); border-color:rgba(239,68,68,.3); }
   .btn-red:hover { background:rgba(239,68,68,.25); }
-  .btn-full { width:100%; justify-content:center; padding:.75rem; font-size:.85rem; }
   .modal-overlay { display:none; position:fixed; inset:0; background:rgba(0,0,0,.7); backdrop-filter:blur(8px); z-index:1000; align-items:center; justify-content:center; padding:1rem; }
   .modal-overlay.open { display:flex; }
-  .modal { background:var(--bg2); border:1px solid rgba(255,255,255,.1); border-radius:1.25rem; width:100%; max-width:480px; overflow:hidden; box-shadow:0 25px 50px rgba(0,0,0,.8); animation:slideUp .3s ease; }
+  .modal { background:var(--bg2); border:1px solid rgba(255,255,255,.1); border-radius:1.25rem; width:100%; max-width:520px; overflow:hidden; box-shadow:0 25px 50px rgba(0,0,0,.8); animation:slideUp .3s ease; }
   .modal-header { padding:1.25rem 1.5rem; border-bottom:1px solid var(--border); background:rgba(255,255,255,.02); }
   .modal-title { font-weight:800; text-transform:uppercase; letter-spacing:.08em; font-size:1rem; background:linear-gradient(90deg,var(--violet),var(--cyan)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }
   .modal-body { padding:1.5rem; }
   .modal-footer { padding:1rem 1.5rem; border-top:1px solid var(--border); display:flex; gap:.75rem; justify-content:flex-end; }
   .field { margin-bottom:1rem; }
-  .field label { display:block; font-size:.72rem; color:var(--muted); font-family:'JetBrains Mono',monospace; text-transform:uppercase; letter-spacing:.1em; margin-bottom:.4rem; }
-  .field input, .field textarea { width:100%; background:rgba(0,0,0,.4); border:1px solid rgba(255,255,255,.1); border-radius:.625rem; padding:.65rem .875rem; color:var(--text); font-family:'JetBrains Mono',monospace; font-size:.8rem; outline:none; transition:border-color .2s; resize:vertical; }
-  .field input:focus, .field textarea:focus { border-color:var(--violet); box-shadow:0 0 0 2px rgba(139,92,246,.15); }
+  .field label { display:block; font-size:.7rem; color:var(--muted); font-family:'JetBrains Mono',monospace; text-transform:uppercase; letter-spacing:.1em; margin-bottom:.4rem; }
+  .field input, .field textarea, .field select { width:100%; background:rgba(0,0,0,.4); border:1px solid rgba(255,255,255,.1); border-radius:.625rem; padding:.65rem .875rem; color:var(--text); font-family:'JetBrains Mono',monospace; font-size:.8rem; outline:none; transition:border-color .2s; resize:vertical; }
+  .field input:focus, .field textarea:focus, .field select:focus { border-color:var(--violet); box-shadow:0 0 0 2px rgba(139,92,246,.15); }
   .field-row { display:grid; grid-template-columns:1fr 1fr; gap:.75rem; }
   .section-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:1rem; flex-wrap:wrap; gap:.75rem; }
   .actions-bar { display:flex; gap:.5rem; flex-wrap:wrap; }
@@ -1442,17 +1648,22 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   .text-xs { font-size:.72rem; }
   .empty-state { padding:3rem; text-align:center; color:var(--muted); font-family:'JetBrains Mono',monospace; font-size:.75rem; text-transform:uppercase; letter-spacing:.1em; }
   .toast-container { position:fixed; bottom:1.5rem; right:1.5rem; z-index:9999; display:flex; flex-direction:column; gap:.5rem; }
-  .toast { padding:.75rem 1.25rem; border-radius:.625rem; font-size:.82rem; font-weight:600; animation:slideUp .3s ease; max-width:300px; border:1px solid transparent; }
+  .toast { padding:.75rem 1.25rem; border-radius:.625rem; font-size:.82rem; font-weight:600; animation:slideUp .3s ease; max-width:340px; border:1px solid transparent; }
   .toast-success { background:rgba(34,197,94,.15); color:var(--green); border-color:rgba(34,197,94,.3); }
   .toast-error { background:rgba(239,68,68,.15); color:var(--red); border-color:rgba(239,68,68,.3); }
   .refresh-indicator { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--cyan); animation:pulse 1s infinite; margin-left:.5rem; }
-  .toggle-switch { position:relative; width:44px; height:24px; }
+  .toggle-switch { position:relative; width:44px; height:24px; flex-shrink:0; }
   .toggle-switch input { opacity:0; width:0; height:0; }
   .toggle-slider { position:absolute; cursor:pointer; inset:0; background:#374151; border-radius:24px; transition:.3s; }
   .toggle-slider::before { position:absolute; content:""; height:18px; width:18px; left:3px; bottom:3px; background:#fff; border-radius:50%; transition:.3s; }
   input:checked + .toggle-slider { background:var(--green); }
   input:checked + .toggle-slider::before { transform:translateX(20px); }
-  @media (max-width:640px) { .sidebar{width:56px} .sidebar-logo-text,.sidebar-sub,.nav-item span{display:none} .nav-item{justify-content:center} .page{padding:1rem} }
+  pre.json-box { background:rgba(0,0,0,.55); border:1px solid var(--border); border-radius:.75rem; padding:1rem; font-family:'JetBrains Mono',monospace; font-size:.76rem; color:#a5f3fc; overflow-x:auto; max-height:420px; white-space:pre-wrap; word-break:break-word; }
+  .key-pill { display:inline-flex; align-items:center; gap:.35rem; background:rgba(0,0,0,.45); border:1px solid var(--border); padding:.25rem .55rem; border-radius:.4rem; font-family:'JetBrains Mono',monospace; font-size:.74rem; color:#e9d5ff; }
+  .quota-chip { display:inline-block; padding:.14rem .42rem; border-radius:.35rem; font-size:.69rem; font-family:'JetBrains Mono',monospace; background:rgba(6,182,212,.1); color:var(--cyan); border:1px solid rgba(6,182,212,.22); margin-bottom:.2rem; }
+  .quota-chip.warn { background:rgba(245,158,11,.12); color:var(--amber); border-color:rgba(245,158,11,.25); }
+  .quota-chip.full { background:rgba(239,68,68,.12); color:var(--red); border-color:rgba(239,68,68,.25); }
+  @media (max-width:640px) { .sidebar{width:56px} .sidebar-logo-text,.sidebar-sub,.nav-item span{display:none} .nav-item{justify-content:center} .page{padding:1rem} .field-row{grid-template-columns:1fr} }
 </style>
 </head>
 <body>
@@ -1479,12 +1690,14 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   <nav class="sidebar">
     <div class="sidebar-logo">
       <div class="sidebar-logo-text">Rdx Admin</div>
-      <div class="sidebar-sub">BYPASS CONTROL</div>
+      <div class="sidebar-sub">API & BYPASS CONTROL</div>
     </div>
     <div class="sidebar-nav">
       <button class="nav-item active" onclick="showPage('dashboard')" id="nav-dashboard"><span class="nav-icon">📊</span><span>Dashboard</span></button>
+      <button class="nav-item" onclick="showPage('keys')" id="nav-keys"><span class="nav-icon">🔑</span><span>API Keys</span></button>
       <button class="nav-item" onclick="showPage('accounts')" id="nav-accounts"><span class="nav-icon">👤</span><span>Accounts</span></button>
       <button class="nav-item" onclick="showPage('bots')" id="nav-bots"><span class="nav-icon">⚡</span><span>Bots</span></button>
+      <button class="nav-item" onclick="showPage('tester')" id="nav-tester"><span class="nav-icon">🧪</span><span>Live Test</span></button>
     </div>
     <div class="sidebar-footer">
       <button class="btn-logout" onclick="logout()"><span class="nav-icon">🚪</span><span>Logout</span></button>
@@ -1502,6 +1715,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       <div class="section-header">
         <div style="font-weight:700;font-size:.9rem;">Quick Actions</div>
         <div class="actions-bar">
+          <button class="btn btn-violet" onclick="showPage('keys');loadKeys()">🔑 Manage API Keys</button>
+          <button class="btn btn-cyan" onclick="showPage('tester')">🧪 Live Bypass Test</button>
           <button class="btn btn-green" onclick="apiCall('POST','/admin/api/resume-all').then(()=>{toast('All resumed','success');refresh()})">▶ Resume All</button>
           <button class="btn btn-amber" onclick="apiCall('POST','/admin/api/pause-all').then(()=>{toast('All paused','success');refresh()})">⏸ Pause All</button>
         </div>
@@ -1511,6 +1726,50 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <thead><tr><th>Account</th><th>Status</th><th>Bypasses</th><th>Win Rate</th><th>Last Used</th></tr></thead>
           <tbody id="dashTable"><tr><td colspan="5" class="empty-state">Loading...</td></tr></tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- API Keys Control Panel -->
+    <div class="page" id="page-keys">
+      <div class="page-header">
+        <div class="page-title">API Key Control Panel</div>
+        <div class="page-sub">MANUAL OR AUTO KEYS · VALIDITY DAYS · PER-MINUTE &amp; DAILY LIMITS</div>
+      </div>
+
+      <div class="glass" style="padding:1.25rem 1.5rem;margin-bottom:1.5rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:700;font-size:.92rem;" id="requireKeyLabel">Require API Key on /bypass &amp; /bypass/async: OFF</div>
+          <div class="text-xs text-muted text-mono" style="margin-top:.2rem;">When ON, every bypass call requires a valid, non-expired API key within its per-minute &amp; daily quota.</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:.75rem;">
+          <button class="btn btn-cyan" onclick="loadKeys()">🔄 Refresh</button>
+          <button class="btn btn-violet" onclick="openKeyModal()">➕ Generate API Key</button>
+          <label class="toggle-switch">
+            <input type="checkbox" id="requireKeyToggle" onchange="toggleRequireApiKey(this.checked)">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="glass">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>API Key</th>
+                <th>Label &amp; Mode</th>
+                <th>Status</th>
+                <th>Rate Limits (Min / Day)</th>
+                <th>Validity / Expiry</th>
+                <th>Total Usage</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="keysTable">
+              <tr><td colspan="7" class="empty-state">Loading keys...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -1545,8 +1804,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem;margin-bottom:1.5rem;">
-
-        <!-- DZHQ Card -->
         <div class="glass" style="padding:1.5rem;">
           <div style="display:flex;align-items:center;gap:.875rem;margin-bottom:1rem;">
             <div style="width:44px;height:44px;border-radius:.75rem;background:rgba(139,92,246,.15);border:1px solid rgba(139,92,246,.3);display:flex;align-items:center;justify-content:center;font-size:1.25rem;">🏆</div>
@@ -1565,12 +1822,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
               <span class="toggle-slider"></span>
             </label>
           </div>
-          <div style="margin-top:.875rem;font-size:.75rem;color:var(--muted);line-height:1.6;">
-            Races in parallel with Nick. Whichever replies first wins. If disabled, only Nick runs.
-          </div>
         </div>
 
-        <!-- Nick Card -->
         <div class="glass" style="padding:1.5rem;">
           <div style="display:flex;align-items:center;gap:.875rem;margin-bottom:1rem;">
             <div style="width:44px;height:44px;border-radius:.75rem;background:rgba(6,182,212,.15);border:1px solid rgba(6,182,212,.3);display:flex;align-items:center;justify-content:center;font-size:1.25rem;">⚡</div>
@@ -1589,12 +1842,8 @@ ADMIN_HTML = r"""<!DOCTYPE html>
               <span class="toggle-slider"></span>
             </label>
           </div>
-          <div style="margin-top:.875rem;font-size:.75rem;color:var(--muted);line-height:1.6;">
-            Races in parallel with DZHQ. If disabled, only DZHQ runs.
-          </div>
         </div>
 
-        <!-- Alex Bot Card -->
         <div class="glass" style="padding:1.5rem;">
           <div style="display:flex;align-items:center;gap:.875rem;margin-bottom:1rem;">
             <div style="width:44px;height:44px;border-radius:.75rem;background:rgba(236,72,153,.15);border:1px solid rgba(236,72,153,.3);display:flex;align-items:center;justify-content:center;font-size:1.25rem;">🅰️</div>
@@ -1606,64 +1855,47 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           <div style="display:flex;align-items:center;justify-content:space-between;padding:.875rem 1rem;background:rgba(0,0,0,.25);border-radius:.625rem;border:1px solid rgba(255,255,255,.06);">
             <div>
               <div style="font-size:.82rem;font-weight:600;" id="alexBotLabel">Enabled</div>
-              <div class="text-xs text-muted text-mono">Races the Alex API on URLKing / MonteOlympus links</div>
+              <div class="text-xs text-muted text-mono">Races Alex API on URLKing / MonteOlympus</div>
             </div>
             <label class="toggle-switch">
               <input type="checkbox" id="alexBotToggle" onchange="toggleBot('alex_bot', this.checked)">
               <span class="toggle-slider"></span>
             </label>
           </div>
-          <div style="margin-top:.875rem;font-size:.75rem;color:var(--muted);line-height:1.6;">
-            On = Alex API aur @alexbypassbot dono ek saath try karte hain — jo pehle jawab de wohi jeetta hai. Off = sirf Alex API.
-          </div>
         </div>
-      </div>
 
-
-        <!-- DZHQ First Card -->
         <div class="glass" style="padding:1.5rem;grid-column:1/-1;">
           <div style="display:flex;align-items:center;gap:.875rem;margin-bottom:1rem;">
             <div style="width:44px;height:44px;border-radius:.75rem;background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.3);display:flex;align-items:center;justify-content:center;font-size:1.25rem;">⚙️</div>
             <div>
               <div style="font-weight:700;font-size:.95rem;">DZHQ First Mode</div>
-              <div class="text-xs text-muted text-mono">DZHQ pehle koshish karta hai — Nick sirf tab kaam karta hai jab DZHQ fail ho</div>
+              <div class="text-xs text-muted text-mono">DZHQ tries first; Nick runs as fallback if DZHQ fails</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;padding:.875rem 1rem;background:rgba(0,0,0,.25);border-radius:.625rem;border:1px solid rgba(255,255,255,.06);">
             <div>
               <div style="font-size:.82rem;font-weight:600;" id="dzhqFirstLabel">Disabled (Parallel Race)</div>
-              <div class="text-xs text-muted text-mono">Off = Both run together &nbsp;|&nbsp; On = DZHQ first, Nick as fallback</div>
+              <div class="text-xs text-muted text-mono">Off = Both run together | On = DZHQ first, Nick fallback</div>
             </div>
             <label class="toggle-switch">
               <input type="checkbox" id="dzhqFirstToggle" onchange="toggleBot('dzhq_first', this.checked)">
               <span class="toggle-slider"></span>
             </label>
           </div>
-          <div style="margin-top:.875rem;display:grid;grid-template-columns:1fr 1fr;gap:.75rem;">
-            <div style="padding:.75rem 1rem;background:rgba(139,92,246,.08);border:1px solid rgba(139,92,246,.2);border-radius:.5rem;font-size:.75rem;color:var(--muted);line-height:1.7;">
-              <div style="color:var(--text);font-weight:600;margin-bottom:.25rem;">🔴 OFF — Parallel Race</div>
-              DZHQ + Nick dono ek saath chaltay hain. Jo pehle jawab de woh jeet jaata hai.
-            </div>
-            <div style="padding:.75rem 1rem;background:rgba(251,191,36,.06);border:1px solid rgba(251,191,36,.2);border-radius:.5rem;font-size:.75rem;color:var(--muted);line-height:1.7;">
-              <div style="color:var(--text);font-weight:600;margin-bottom:.25rem;">🟡 ON — DZHQ First</div>
-              DZHQ pehle koshish karta hai. Agar DZHQ succeed kare to Nick ko message hi nahi jaata. DZHQ fail ho to Nick fallback karta hai.
-            </div>
-          </div>
         </div>
 
-        <!-- Nick First Card -->
         <div class="glass" style="padding:1.5rem;grid-column:1/-1;">
           <div style="display:flex;align-items:center;gap:.875rem;margin-bottom:1rem;">
             <div style="width:44px;height:44px;border-radius:.75rem;background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.3);display:flex;align-items:center;justify-content:center;font-size:1.25rem;">⚡</div>
             <div>
               <div style="font-weight:700;font-size:.95rem;">Nick First Mode</div>
-              <div class="text-xs text-muted text-mono">Nick pehle koshish karta hai — DZHQ sirf tab kaam karta hai jab Nick fail ho</div>
+              <div class="text-xs text-muted text-mono">Nick tries first; DZHQ runs as fallback if Nick fails</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;padding:.875rem 1rem;background:rgba(0,0,0,.25);border-radius:.625rem;border:1px solid rgba(255,255,255,.06);">
             <div>
               <div style="font-size:.82rem;font-weight:600;" id="nickFirstLabel">Disabled (Parallel Race)</div>
-              <div class="text-xs text-muted text-mono">Off = Both run together &nbsp;|&nbsp; On = Nick first, DZHQ as fallback</div>
+              <div class="text-xs text-muted text-mono">Off = Both run together | On = Nick first, DZHQ fallback</div>
             </div>
             <label class="toggle-switch">
               <input type="checkbox" id="nickFirstToggle" onchange="toggleBot('nick_first', this.checked)">
@@ -1672,19 +1904,18 @@ ADMIN_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- Random Mode Card -->
         <div class="glass" style="padding:1.5rem;grid-column:1/-1;">
           <div style="display:flex;align-items:center;gap:.875rem;margin-bottom:1rem;">
             <div style="width:44px;height:44px;border-radius:.75rem;background:rgba(139,92,246,.12);border:1px solid rgba(139,92,246,.3);display:flex;align-items:center;justify-content:center;font-size:1.25rem;">🎲</div>
             <div>
               <div style="font-weight:700;font-size:.95rem;">Random Mode</div>
-              <div class="text-xs text-muted text-mono">Kabhi 5 link Nick pe, kabhi 10 link DZHQ pe — dono bots baari-baari switch hote rehte hain</div>
+              <div class="text-xs text-muted text-mono">Switches between DZHQ and Nick in random 3-10 link batches</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;padding:.875rem 1rem;background:rgba(0,0,0,.25);border-radius:.625rem;border:1px solid rgba(255,255,255,.06);">
             <div>
               <div style="font-size:.82rem;font-weight:600;" id="randomModeLabel">Disabled</div>
-              <div class="text-xs text-muted text-mono" id="randomModeInfo">Har switch par 3-10 links ka random batch ek hi bot ko jaata hai</div>
+              <div class="text-xs text-muted text-mono" id="randomModeInfo">Random 3-10 link batch per switch</div>
             </div>
             <label class="toggle-switch">
               <input type="checkbox" id="randomModeToggle" onchange="toggleBot('random_mode', this.checked)">
@@ -1694,17 +1925,57 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Race mode info banner -->
       <div class="glass" style="padding:1.25rem 1.5rem;display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
         <div style="font-size:1.5rem;">🏁</div>
         <div>
           <div style="font-weight:700;font-size:.9rem;margin-bottom:.2rem;" id="raceModeText">2-Way Race Active</div>
-          <div class="text-xs text-muted text-mono" id="raceModeDesc">Both bots receive the link simultaneously — first valid response wins and is returned to the caller.</div>
+          <div class="text-xs text-muted text-mono" id="raceModeDesc">Both bots receive the link simultaneously — first valid response wins.</div>
         </div>
         <div id="raceBadge" class="badge badge-active" style="margin-left:auto;">RACING</div>
       </div>
     </div>
 
+    <!-- Live Status & Bypass Tester -->
+    <div class="page" id="page-tester">
+      <div class="page-header">
+        <div class="page-title">Live Status &amp; Bypass Tester</div>
+        <div class="page-sub">REAL-TIME HEALTH CHECK · SYNC &amp; ASYNC BYPASS RUNNER</div>
+      </div>
+
+      <div class="glass" style="padding:1.25rem 1.5rem;margin-bottom:1.5rem;">
+        <div class="section-header" style="margin-bottom:.75rem;">
+          <div style="font-weight:700;font-size:.92rem;">Live /status Snapshot</div>
+          <button class="btn btn-sm btn-cyan" onclick="loadLiveStatus()">🔄 Refresh Now</button>
+        </div>
+        <pre class="json-box" id="liveStatusBox" style="max-height:220px;">Click Refresh Now or wait for load...</pre>
+      </div>
+
+      <div class="glass" style="padding:1.5rem;">
+        <div style="font-weight:700;font-size:.95rem;margin-bottom:1rem;">Run Live Bypass Test</div>
+        <div class="field">
+          <label>Target Link to Bypass</label>
+          <input type="text" id="testLinkInput" placeholder="https://sfl.gl/cus8U">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>API Key (Optional or Select Saved Key)</label>
+            <select id="testKeySelect" onchange="document.getElementById('testKeyInput').value = this.value">
+              <option value="">-- No key / Manual below --</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Custom API Key Value</label>
+            <input type="text" id="testKeyInput" placeholder="rdx_... or custom key">
+          </div>
+        </div>
+        <div class="actions-bar" style="margin-bottom:1rem;">
+          <button class="btn btn-violet" onclick="runLiveBypass(false)" id="runSyncBtn">⚡ Test /bypass (Sync)</button>
+          <button class="btn btn-cyan" onclick="runLiveBypass(true)" id="runAsyncBtn">⏳ Test /bypass/async (Poll)</button>
+        </div>
+        <div id="testMeta" class="text-xs text-mono text-muted" style="margin-bottom:.5rem;">Ready</div>
+        <pre class="json-box" id="testOutputBox">{}</pre>
+      </div>
+    </div>
   </main>
 </div>
 
@@ -1741,19 +2012,107 @@ ADMIN_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- Generate API Key Modal -->
+<div class="modal-overlay" id="keyModal">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title">Generate API Key</div></div>
+    <div class="modal-body">
+      <div class="field">
+        <label>Generation Mode</label>
+        <select id="keyGenMode" onchange="onKeyModeChange()">
+          <option value="auto">Automatic (Random rdx_... key)</option>
+          <option value="manual">Manual (Enter custom key)</option>
+        </select>
+      </div>
+      <div class="field" id="manualKeyField" style="display:none;">
+        <label>Custom Key String</label>
+        <input type="text" id="manualKeyInput" placeholder="e.g. RDX-VIP-2026">
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>Label / Client Name</label>
+          <input type="text" id="keyLabelInput" placeholder="e.g. Customer A">
+        </div>
+        <div class="field">
+          <label>Validity Days (0 = Unlimited)</label>
+          <input type="number" id="keyDaysInput" value="30" min="0" max="3650">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>Per-Minute Limit (0 = Unlimited)</label>
+          <input type="number" id="keyRpmInput" value="0" min="0" max="100000" placeholder="e.g. 10">
+        </div>
+        <div class="field">
+          <label>Daily Limit (0 = Unlimited)</label>
+          <input type="number" id="keyDailyInput" value="0" min="0" max="10000000" placeholder="e.g. 500">
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal('keyModal')">Cancel</button>
+      <button class="btn btn-violet" onclick="submitCreateKey()">Create Key</button>
+    </div>
+  </div>
+</div>
+
+<!-- Edit Rate Limits Modal -->
+<div class="modal-overlay" id="limitsModal">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title" id="limitsModalTitle">Edit Key Rate Limits</div></div>
+    <div class="modal-body">
+      <div class="field-row">
+        <div class="field">
+          <label>Requests / Minute (0 = Unlimited)</label>
+          <input type="number" id="editRpmInput" value="0" min="0" max="100000">
+        </div>
+        <div class="field">
+          <label>Requests / Day (0 = Unlimited)</label>
+          <input type="number" id="editDailyInput" value="0" min="0" max="10000000">
+        </div>
+      </div>
+      <label style="display:flex;align-items:center;gap:.5rem;font-size:.78rem;color:var(--muted);cursor:pointer;">
+        <input type="checkbox" id="resetQuotaCheck"> Reset current minute &amp; today's counters to 0
+      </label>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal('limitsModal')">Cancel</button>
+      <button class="btn btn-cyan" onclick="submitEditLimits()">Save Limits</button>
+    </div>
+  </div>
+</div>
+
+<!-- Extend Key Days Modal -->
+<div class="modal-overlay" id="extendModal">
+  <div class="modal">
+    <div class="modal-header"><div class="modal-title" id="extendModalTitle">Extend Key Validity</div></div>
+    <div class="modal-body">
+      <div class="field">
+        <label>Set Validity Days From Now (0 = Unlimited)</label>
+        <input type="number" id="extendDaysInput" value="30" min="0" max="3650">
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" onclick="closeModal('extendModal')">Cancel</button>
+      <button class="btn btn-cyan" onclick="submitExtendKey()">Save Validity</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast-container" id="toastContainer"></div>
 
 <script>
 const TOKEN_KEY = 'Rdx_admin_token';
 let token = localStorage.getItem(TOKEN_KEY) || '';
 let currentSessionAccId = null;
+let currentExtendKey = null;
+let currentLimitsKey = null;
 let refreshTimer = null;
 
-// Bubbles
 (function() {
   const colors = ['#8b5cf6','#06b6d4','#ec4899','#3b82f6','#22c55e','#f59e0b'];
   const wrap = document.getElementById('bubbles');
-  for (let i = 0; i < 28; i++) {
+  for (let i = 0; i < 24; i++) {
     const b = document.createElement('div');
     b.className = 'bubble';
     const size = Math.random()*60+20;
@@ -1805,6 +2164,8 @@ function showApp() {
   document.getElementById('mainApp').classList.add('visible');
   startRefresh();
   loadBotsStatus();
+  loadKeys();
+  loadLiveStatus();
 }
 
 function logout() {
@@ -1819,6 +2180,8 @@ function showPage(name) {
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById('page-'+name).classList.add('active');
   document.getElementById('nav-'+name).classList.add('active');
+  if (name === 'keys') loadKeys();
+  if (name === 'tester') { loadKeys(); loadLiveStatus(); }
 }
 
 function startRefresh() { refresh(); refreshTimer = setInterval(refresh, 5000); }
@@ -1857,8 +2220,8 @@ function renderAccounts(accs) {
 }
 
 function statusBadge(s) {
-  const cls = {active:'badge-active',paused:'badge-paused',error:'badge-error',connecting:'badge-connecting'};
-  const dotCls = {active:'dot-active',paused:'dot-paused',error:'dot-error',connecting:'dot-connecting'};
+  const cls = {active:'badge-active',paused:'badge-paused',error:'badge-error',connecting:'badge-connecting',expired:'badge-error',disabled:'badge-paused'};
+  const dotCls = {active:'dot-active',paused:'dot-paused',error:'dot-error',connecting:'dot-connecting',expired:'dot-error',disabled:'dot-paused'};
   return `<span class="badge ${cls[s]||'badge-connecting'}"><span class="dot ${dotCls[s]||'dot-connecting'}"></span>${s}</span>`;
 }
 
@@ -1910,6 +2273,238 @@ async function submitUpdateSession() {
   catch(e){toast(e.message,'error');}
 }
 
+// ── API Keys Panel ───────────────────────────────────────────────────
+function _quotaBadgeHtml(used, limit, suffix) {
+  if (!limit || limit <= 0) {
+    return `<div class="quota-chip">${used} / ∞ ${suffix}</div>`;
+  }
+  const pct = used / limit;
+  const cls = pct >= 1 ? 'quota-chip full' : (pct >= 0.8 ? 'quota-chip warn' : 'quota-chip');
+  return `<div class="${cls}">${used} / ${limit} ${suffix}</div>`;
+}
+
+async function loadKeys() {
+  try {
+    const d = await apiCall('GET', '/admin/api/keys');
+    const reqToggle = document.getElementById('requireKeyToggle');
+    const reqLabel = document.getElementById('requireKeyLabel');
+    if (reqToggle) reqToggle.checked = !!d.require_api_key;
+    if (reqLabel) {
+      reqLabel.textContent = `Require API Key on /bypass & /bypass/async: ${d.require_api_key ? 'ON (Enforced)' : 'OFF (Optional)'}`;
+      reqLabel.style.color = d.require_api_key ? 'var(--green)' : 'var(--amber)';
+    }
+    const list = d.keys || [];
+    const sel = document.getElementById('testKeySelect');
+    if (sel) {
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">-- No key / Manual below --</option>' + list.map(k =>
+        `<option value="${esc(k.key)}">${esc(k.label)} (${k.computed_status}) — ${esc(k.key.slice(0,12))}...</option>`
+      ).join('');
+      sel.value = prev;
+    }
+
+    document.getElementById('keysTable').innerHTML = list.length ? list.map(k => {
+      const expText = k.expires_at
+        ? `${k.remaining_days}d left (${new Date(k.expires_at).toLocaleDateString()})`
+        : 'Unlimited (Never expires)';
+      return `<tr>
+        <td>
+          <div class="key-pill"><span>${esc(k.key)}</span></div>
+          <div style="margin-top:.25rem;">
+            <button class="btn btn-sm btn-cyan" style="padding:.15rem .45rem;font-size:.68rem;" onclick="copyText('${esc(k.key)}')">Copy</button>
+          </div>
+        </td>
+        <td>
+          <b>${esc(k.label)}</b>
+          <div class="text-xs text-muted text-mono">Mode: ${esc(k.mode)} · Days: ${k.days || 0}</div>
+        </td>
+        <td>${statusBadge(k.computed_status)}</td>
+        <td>
+          ${_quotaBadgeHtml(k.minute_used || 0, k.rpm_limit || 0, 'min')}<br>
+          ${_quotaBadgeHtml(k.daily_used || 0, k.daily_limit || 0, 'day')}
+        </td>
+        <td class="text-xs text-mono">${esc(expText)}</td>
+        <td class="text-xs text-mono">
+          <div>Total: <b>${k.usage_count}</b></div>
+          <div style="color:var(--green)">OK: ${k.success_count} · Fail: ${k.fail_count}</div>
+          <div class="text-muted">${k.last_used ? timeAgo(k.last_used) : 'Never'}</div>
+        </td>
+        <td>
+          <div style="display:flex;gap:.3rem;flex-wrap:wrap;">
+            <button class="btn btn-sm btn-violet" onclick="openLimitsModal('${esc(k.key)}', ${k.rpm_limit||0}, ${k.daily_limit||0})">Limits</button>
+            <button class="btn btn-sm ${k.enabled ? 'btn-amber' : 'btn-green'}" onclick="toggleKey('${esc(k.key)}', ${!k.enabled})">${k.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn btn-sm btn-cyan" onclick="openExtendModal('${esc(k.key)}')">+Days</button>
+            <button class="btn btn-sm btn-red" onclick="deleteKey('${esc(k.key)}')">🗑</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="7" class="empty-state">No API keys created yet. Click "Generate API Key".</td></tr>';
+  } catch (e) {}
+}
+
+function copyText(txt) {
+  navigator.clipboard?.writeText(txt).then(() => toast('Copied to clipboard', 'success')).catch(() => toast(txt, 'success'));
+}
+
+function openKeyModal() {
+  document.getElementById('keyGenMode').value = 'auto';
+  document.getElementById('manualKeyInput').value = '';
+  document.getElementById('keyLabelInput').value = '';
+  document.getElementById('keyDaysInput').value = '30';
+  document.getElementById('keyRpmInput').value = '0';
+  document.getElementById('keyDailyInput').value = '0';
+  onKeyModeChange();
+  document.getElementById('keyModal').classList.add('open');
+}
+
+function onKeyModeChange() {
+  const mode = document.getElementById('keyGenMode').value;
+  document.getElementById('manualKeyField').style.display = mode === 'manual' ? 'block' : 'none';
+}
+
+async function submitCreateKey() {
+  const mode = document.getElementById('keyGenMode').value;
+  const customKey = mode === 'manual' ? document.getElementById('manualKeyInput').value.trim() : '';
+  const label = document.getElementById('keyLabelInput').value.trim();
+  const days = parseInt(document.getElementById('keyDaysInput').value || '0', 10);
+  const rpm_limit = parseInt(document.getElementById('keyRpmInput').value || '0', 10);
+  const daily_limit = parseInt(document.getElementById('keyDailyInput').value || '0', 10);
+  if (mode === 'manual' && !customKey) { toast('Enter a manual key string', 'error'); return; }
+  try {
+    const r = await apiCall('POST', '/admin/api/keys', { custom_key: customKey, label, days, rpm_limit, daily_limit });
+    if (r.error) { toast(r.error, 'error'); return; }
+    toast('API key created!', 'success');
+    closeModal('keyModal');
+    loadKeys();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function openLimitsModal(keyStr, rpm, daily) {
+  currentLimitsKey = keyStr;
+  document.getElementById('limitsModalTitle').textContent = `Limits: ${keyStr.slice(0, 18)}...`;
+  document.getElementById('editRpmInput').value = rpm || 0;
+  document.getElementById('editDailyInput').value = daily || 0;
+  document.getElementById('resetQuotaCheck').checked = false;
+  document.getElementById('limitsModal').classList.add('open');
+}
+
+async function submitEditLimits() {
+  const rpm_limit = parseInt(document.getElementById('editRpmInput').value || '0', 10);
+  const daily_limit = parseInt(document.getElementById('editDailyInput').value || '0', 10);
+  const reset_counters = document.getElementById('resetQuotaCheck').checked;
+  try {
+    await apiCall('POST', '/admin/api/keys/limits', {
+      key: currentLimitsKey,
+      rpm_limit,
+      daily_limit,
+      reset_counters,
+    });
+    toast('Rate limits updated', 'success');
+    closeModal('limitsModal');
+    loadKeys();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function toggleKey(keyStr, enabled) {
+  try {
+    await apiCall('POST', '/admin/api/keys/toggle', { key: keyStr, enabled });
+    toast(`Key ${enabled ? 'enabled' : 'disabled'}`, 'success');
+    loadKeys();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function openExtendModal(keyStr) {
+  currentExtendKey = keyStr;
+  document.getElementById('extendModalTitle').textContent = `Extend Key: ${keyStr.slice(0, 16)}...`;
+  document.getElementById('extendDaysInput').value = '30';
+  document.getElementById('extendModal').classList.add('open');
+}
+
+async function submitExtendKey() {
+  const days = parseInt(document.getElementById('extendDaysInput').value || '0', 10);
+  try {
+    await apiCall('POST', '/admin/api/keys/extend', { key: currentExtendKey, days });
+    toast('Validity updated', 'success');
+    closeModal('extendModal');
+    loadKeys();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function deleteKey(keyStr) {
+  if (!confirm('Delete this API key?')) return;
+  try {
+    await apiCall('DELETE', '/admin/api/keys/' + encodeURIComponent(keyStr));
+    toast('Key deleted', 'success');
+    loadKeys();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function toggleRequireApiKey(enabled) {
+  try {
+    await apiCall('POST', '/admin/api/keys/settings', { require_api_key: enabled });
+    toast(`Require API Key: ${enabled ? 'ON' : 'OFF'}`, 'success');
+    loadKeys();
+  } catch (e) { toast(e.message, 'error'); loadKeys(); }
+}
+
+// ── Live Status & Bypass Tester ──────────────────────────────────────
+async function loadLiveStatus() {
+  try {
+    const r = await fetch('/status');
+    const d = await r.json();
+    document.getElementById('liveStatusBox').textContent = JSON.stringify(d, null, 2);
+  } catch (e) {
+    document.getElementById('liveStatusBox').textContent = 'Failed to fetch /status: ' + e.message;
+  }
+}
+
+async function runLiveBypass(useAsync) {
+  const link = document.getElementById('testLinkInput').value.trim();
+  const key = document.getElementById('testKeyInput').value.trim();
+  if (!link) { toast('Enter a link to test', 'error'); return; }
+  const meta = document.getElementById('testMeta');
+  const out = document.getElementById('testOutputBox');
+  const start = performance.now();
+  meta.textContent = useAsync ? 'Starting /bypass/async job...' : 'Sending request to /bypass...';
+  out.textContent = 'Running...';
+
+  const qs = new URLSearchParams({ link });
+  if (key) qs.set('api_key', key);
+
+  try {
+    if (!useAsync) {
+      const r = await fetch('/bypass?' + qs.toString());
+      const d = await r.json();
+      const elapsed = Math.round(performance.now() - start);
+      meta.textContent = `HTTP ${r.status} · Client elapsed: ${elapsed}ms`;
+      out.textContent = JSON.stringify(d, null, 2);
+      loadKeys();
+    } else {
+      const r = await fetch('/bypass/async?' + qs.toString());
+      const d = await r.json();
+      if (!d.job_id) {
+        meta.textContent = `HTTP ${r.status}`;
+        out.textContent = JSON.stringify(d, null, 2);
+        loadKeys();
+        return;
+      }
+      for (let i = 0; i < 60; i++) {
+        await new Promise(res => setTimeout(res, 1500));
+        const sr = await fetch(`/bypass/status/${encodeURIComponent(d.job_id)}`);
+        const sd = await sr.json();
+        const elapsed = Math.round(performance.now() - start);
+        meta.textContent = `Job ${d.job_id} · Status: ${sd.status} · Elapsed: ${elapsed}ms`;
+        out.textContent = JSON.stringify(sd, null, 2);
+        if (sd.status === 'success' || sd.status === 'failed') break;
+      }
+      loadKeys();
+    }
+  } catch (e) {
+    meta.textContent = 'Request failed';
+    out.textContent = e.message;
+  }
+}
+
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 document.querySelectorAll('.modal-overlay').forEach(el=>{ el.addEventListener('click',e=>{if(e.target===el)el.classList.remove('open');}); });
 
@@ -1948,9 +2543,9 @@ function _applyBotState(d) {
   if (rmLbl) { rmLbl.textContent = d.random_mode ? 'ON — Random Switching' : 'Disabled'; rmLbl.style.color = d.random_mode ? 'var(--green)' : 'var(--muted)'; }
   if (rmInfo) {
     if (d.random_mode && d.random && d.random.current) {
-      rmInfo.textContent = `Abhi ${d.random.current.toUpperCase()} chal raha hai — ${d.random.remaining}/${d.random.batch} links baaki, phir doosre bot par switch`;
+      rmInfo.textContent = `Active: ${d.random.current.toUpperCase()} — ${d.random.remaining}/${d.random.batch} links left before switch`;
     } else {
-      rmInfo.textContent = 'Har switch par 3-10 links ka random batch ek hi bot ko jaata hai';
+      rmInfo.textContent = 'Random 3-10 link batch per switch';
     }
   }
   if (abEl) abEl.checked = (d.alex_bot !== false);
@@ -1963,46 +2558,29 @@ function _applyBotState(d) {
   if (raceText && raceBadge) {
     if (d.dzhq && d.nick && d.random_mode) {
       raceText.textContent = 'Random Mode — Auto Switching';
-      if (raceDesc) raceDesc.textContent = 'Ek bot ko 3-10 links ka batch jaata hai, phir doosre bot par switch ho jaata hai. Fail hone par doosra bot fallback karta hai.';
+      if (raceDesc) raceDesc.textContent = 'Sends random 3-10 link batches per bot, with fallback to the other bot on failure.';
       raceBadge.className = 'badge badge-active';
       raceBadge.textContent = 'RANDOM';
-      raceBadge.style.background = 'rgba(139,92,246,.2)';
-      raceBadge.style.color = '#a78bfa';
     } else if (d.dzhq && d.nick && d.nick_first) {
       raceText.textContent = 'Nick First Mode — DZHQ as Fallback';
-      if (raceDesc) raceDesc.textContent = 'Nick pehle koshish karta hai. Nick succeed ho to DZHQ ko message nahi jaata. Nick fail ho to DZHQ try karta hai.';
+      if (raceDesc) raceDesc.textContent = 'Nick tries first; DZHQ runs as fallback if Nick fails.';
       raceBadge.className = 'badge badge-active';
       raceBadge.textContent = 'NICK FIRST';
-      raceBadge.style.background = 'rgba(56,189,248,.2)';
-      raceBadge.style.color = '#38bdf8';
     } else if (d.dzhq && d.nick && d.dzhq_first) {
       raceText.textContent = 'DZHQ First Mode — Nick as Fallback';
-      if (raceDesc) raceDesc.textContent = 'DZHQ pehle koshish karta hai. DZHQ succeed ho to Nick ko message nahi jaata. DZHQ fail ho to Nick try karta hai.';
+      if (raceDesc) raceDesc.textContent = 'DZHQ tries first; Nick runs as fallback if DZHQ fails.';
       raceBadge.className = 'badge badge-amber';
       raceBadge.textContent = 'DZHQ FIRST';
-      raceBadge.style.background = 'rgba(251,191,36,.2)';
-      raceBadge.style.color = 'var(--amber)';
     } else if (d.dzhq && d.nick) {
       raceText.textContent = '2-Way Race Active — DZHQ + Nick';
       if (raceDesc) raceDesc.textContent = 'Both bots receive the link simultaneously — first valid response wins.';
       raceBadge.className = 'badge badge-active';
       raceBadge.textContent = 'RACING';
-      raceBadge.style.background = '';
-      raceBadge.style.color = '';
-    } else if (d.dzhq) {
-      raceText.textContent = 'Solo Mode — DZHQ Only';
-      if (raceDesc) raceDesc.textContent = 'Only DZHQ group bot is active.';
-      raceBadge.className = 'badge badge-paused';
-      raceBadge.textContent = 'SOLO';
-      raceBadge.style.background = '';
-      raceBadge.style.color = '';
     } else {
-      raceText.textContent = 'Solo Mode — Nick Only';
-      if (raceDesc) raceDesc.textContent = 'Only Nick DM bot is active.';
+      raceText.textContent = d.dzhq ? 'Solo Mode — DZHQ Only' : 'Solo Mode — Nick Only';
+      if (raceDesc) raceDesc.textContent = d.dzhq ? 'Only DZHQ group bot is active.' : 'Only Nick DM bot is active.';
       raceBadge.className = 'badge badge-paused';
       raceBadge.textContent = 'SOLO';
-      raceBadge.style.background = '';
-      raceBadge.style.color = '';
     }
   }
 }
@@ -2040,6 +2618,116 @@ def admin_api_login():
     admin_tokens.add(token)
     threading.Timer(86400, lambda: admin_tokens.discard(token)).start()
     return jsonify({"token": token, "message": "Login successful"})
+
+
+# ── API Key Admin Endpoints ────────────────────────────────────────────────────
+@app.route('/admin/api/keys', methods=['GET'])
+@require_auth
+def admin_list_keys():
+    with api_keys_lock:
+        req_flag = bool(api_key_settings.get("require_api_key", False))
+        items = [_decorate_key(v) for v in api_keys.values()]
+    return jsonify({
+        "require_api_key": req_flag,
+        "total": len(items),
+        "keys": items,
+    })
+
+
+@app.route('/admin/api/keys', methods=['POST'])
+@require_auth
+def admin_create_key():
+    d = request.get_json(silent=True) or {}
+    rec, err = create_api_key_record(
+        custom_key=d.get("custom_key", ""),
+        days=d.get("days", 30),
+        label=d.get("label", ""),
+        rpm_limit=d.get("rpm_limit", 0),
+        daily_limit=d.get("daily_limit", 0),
+    )
+    if err:
+        return jsonify({"error": err}), 400
+    return jsonify({"success": True, "key_record": rec})
+
+
+@app.route('/admin/api/keys/limits', methods=['POST'])
+@require_auth
+def admin_update_key_limits():
+    d = request.get_json(silent=True) or {}
+    k = str(d.get("key", "")).strip()
+    rpm_val = _to_nonneg_int(d.get("rpm_limit"), default=0)
+    daily_val = _to_nonneg_int(d.get("daily_limit"), default=0)
+    reset_counters = bool(d.get("reset_counters", False))
+    with api_keys_lock:
+        if k not in api_keys:
+            return jsonify({"error": "Key not found"}), 404
+        api_keys[k]["rpm_limit"] = rpm_val
+        api_keys[k]["daily_limit"] = daily_val
+        if reset_counters:
+            api_keys[k]["daily_date"] = _today_utc_str()
+            api_keys[k]["daily_used"] = 0
+            _key_minute_hits.pop(k, None)
+        dec = _decorate_key(api_keys[k])
+    save_api_keys_to_file()
+    return jsonify({"success": True, "key_record": dec})
+
+
+@app.route('/admin/api/keys/toggle', methods=['POST'])
+@require_auth
+def admin_toggle_key():
+    d = request.get_json(silent=True) or {}
+    k = str(d.get("key", "")).strip()
+    enab = bool(d.get("enabled", True))
+    with api_keys_lock:
+        if k not in api_keys:
+            return jsonify({"error": "Key not found"}), 404
+        api_keys[k]["enabled"] = enab
+        dec = _decorate_key(api_keys[k])
+    save_api_keys_to_file()
+    return jsonify({"success": True, "key_record": dec})
+
+
+@app.route('/admin/api/keys/extend', methods=['POST'])
+@require_auth
+def admin_extend_key():
+    d = request.get_json(silent=True) or {}
+    k = str(d.get("key", "")).strip()
+    days_val = _to_nonneg_int(d.get("days"), default=30)
+    with api_keys_lock:
+        if k not in api_keys:
+            return jsonify({"error": "Key not found"}), 404
+        api_keys[k]["days"] = days_val
+        api_keys[k]["expires_at"] = (
+            (_utcnow() + timedelta(days=days_val)).isoformat() if days_val > 0 else None
+        )
+        dec = _decorate_key(api_keys[k])
+    save_api_keys_to_file()
+    return jsonify({"success": True, "key_record": dec})
+
+
+@app.route('/admin/api/keys/settings', methods=['POST'])
+@require_auth
+def admin_key_settings():
+    d = request.get_json(silent=True) or {}
+    with api_keys_lock:
+        api_key_settings["require_api_key"] = bool(d.get("require_api_key", False))
+        req_flag = api_key_settings["require_api_key"]
+    save_api_keys_to_file()
+    return jsonify({"success": True, "require_api_key": req_flag})
+
+
+@app.route('/admin/api/keys/<path:key_str>', methods=['DELETE'])
+@require_auth
+def admin_delete_key(key_str):
+    k = urllib.parse.unquote(key_str)
+    with api_keys_lock:
+        if k not in api_keys:
+            return jsonify({"error": "Key not found"}), 404
+        del api_keys[k]
+        _key_minute_hits.pop(k, None)
+    save_api_keys_to_file()
+    return jsonify({"success": True})
+
 
 @app.route('/admin/api/accounts', methods=['GET'])
 @require_auth
@@ -2164,7 +2852,6 @@ def admin_resume_all():
         threading.Thread(target=_thread_target, args=(acc_id,), daemon=True).start()
     return jsonify({"success": True})
 
-# ── Bot toggle endpoints ───────────────────────────────────────────────────────
 def _bots_state(extra=None):
     st = {
         "dzhq":        bot_settings["dzhq"],
@@ -2192,11 +2879,9 @@ def admin_bots_toggle():
     enab = bool(d.get("enabled", True))
     if bot not in ("dzhq", "nick", "dzhq_first", "nick_first", "random_mode", "alex_bot"):
         return jsonify({"success": False, "error": "Invalid bot name"}), 400
-    # Alex bot toggle — independent of the DZHQ/Nick race
     if bot == "alex_bot":
         bot_settings["alex_bot"] = enab
         return jsonify(_bots_state({"success": True, "bot": bot, "enabled": enab}))
-    # Mode toggles — only one mode can be active at a time
     if bot in ("dzhq_first", "nick_first", "random_mode"):
         _set_exclusive_mode(bot if enab else None)
         if bot == "random_mode":
@@ -2205,7 +2890,6 @@ def admin_bots_toggle():
                 _random_state["left"] = 0
                 _random_state["batch"] = 0
         return jsonify(_bots_state({"success": True, "bot": bot, "enabled": enab}))
-    # At least one of dzhq/nick must remain enabled
     other = "nick" if bot == "dzhq" else "dzhq"
     if not enab and not bot_settings[other]:
         return jsonify({"success": False,
@@ -2228,21 +2912,28 @@ def _public_status():
             "failed":     a["fail_count"],
             "last_used":  a["last_used"],
         } for a in accounts.values()]
+    with api_keys_lock:
+        req_key = bool(api_key_settings.get("require_api_key", False))
+        active_keys = sum(1 for k in api_keys.values() if _decorate_key(k)["valid_now"])
     online = [a for a in accs if a["online"]]
     return {
-        "status":         True,
-        "developer":      DEVELOPER,
-        "api_online":     bool(ALEX_BYPASS_API) or len(online) > 0,
-        "total_accounts": len(accs),
+        "status":          True,
+        "developer":       DEVELOPER,
+        "api_online":      bool(ALEX_BYPASS_API) or len(online) > 0,
+        "total_accounts":  len(accs),
         "online_accounts": len(online),
-        "alex_api":       bool(ALEX_BYPASS_API),
-        "bots":           {"dzhq": bot_settings.get("dzhq", True),
-                           "nick": bot_settings.get("nick", True),
-                           "dzhq_first": bot_settings.get("dzhq_first", False),
-                           "nick_first": bot_settings.get("nick_first", False),
-                           "random_mode": bot_settings.get("random_mode", False),
-                           "alex_bot": bot_settings.get("alex_bot", True)},
-        "accounts":       accs,
+        "alex_api":        bool(ALEX_BYPASS_API),
+        "require_api_key": req_key,
+        "active_api_keys": active_keys,
+        "bots": {
+            "dzhq":        bot_settings.get("dzhq", True),
+            "nick":        bot_settings.get("nick", True),
+            "dzhq_first":  bot_settings.get("dzhq_first", False),
+            "nick_first":  bot_settings.get("nick_first", False),
+            "random_mode": bot_settings.get("random_mode", False),
+            "alex_bot":    bot_settings.get("alex_bot", True),
+        },
+        "accounts": accs,
     }
 
 
@@ -2271,7 +2962,7 @@ code{background:#0f1621;border:1px solid var(--line);padding:2px 6px;border-radi
  <div class="card"><div class="mut">API</div><div class="big" id="api">—</div></div>
  <div class="card"><div class="mut">Online accounts</div><div class="big" id="on">—</div></div>
  <div class="card"><div class="mut">Total accounts</div><div class="big" id="tot">—</div></div>
- <div class="card"><div class="mut">Alex resolver</div><div class="big" id="alex">—</div></div>
+ <div class="card"><div class="mut">Active API keys</div><div class="big" id="keys">—</div></div>
 </div>
 <div class="card" style="padding:0"><div id="list"></div></div>
 <p class="mut" style="margin-top:18px">Usage: <code>/bypass?link=YOUR_LINK</code> · JSON: <code>/status</code> · Panel: <code>/admin</code></p>
@@ -2281,8 +2972,8 @@ async function load(){
  try{const d=await (await fetch('/status')).json();
   S('sub').textContent='Developer '+d.developer+' · updated '+new Date().toLocaleTimeString();
   S('api').innerHTML='<span class="dot '+(d.api_online?'on':'off')+'"></span>'+(d.api_online?'Online':'Offline');
-   S('on').textContent=d.online_accounts;S('tot').textContent=d.total_accounts;
-   S('alex').textContent=d.alex_api?'Ready':'Off';
+  S('on').textContent=d.online_accounts;S('tot').textContent=d.total_accounts;
+  S('keys').textContent=d.active_api_keys;
   S('list').innerHTML=d.accounts.length?d.accounts.map(a=>{
    const c=a.status==='active'?'on':(a.status==='paused'||a.status==='connecting'?'pau':'off');
    return '<div class="acc"><div><b><span class="dot '+c+'"></span>'+a.name+'</b>'+
@@ -2303,7 +2994,6 @@ def home():
 # ==================== BYPASS ROUTE ====================
 
 def _single_bypass_payload(original, bypassed, source, response_ms, account, module):
-    """Return the shared response shape for exactly one bypassed URL."""
     return {
         "status":      True,
         "developer":   DEVELOPER,
@@ -2319,17 +3009,17 @@ def _single_bypass_payload(original, bypassed, source, response_ms, account, mod
     }
 
 
-def _run_async_bypass(job_id, link):
-    """Run the existing resolver in its own request context and save its reply."""
+def _run_async_bypass(job_id, link, used_key=None):
     try:
-        # The normal resolver remains the single source of truth.  The header
-        # lets it publish the same flow updates while running in the worker.
+        headers = {"X-Bypass-Job-Id": job_id}
+        if used_key:
+            headers["X-API-Key"] = used_key
         with app.test_request_context(
             "/bypass",
             method="GET",
-            headers={"X-Bypass-Job-Id": job_id},
+            headers=headers,
         ):
-            response = bypass(link_override=link)
+            response = bypass(link_override=link, _skip_key_check=True, _key_for_stats=used_key)
             response_obj = app.make_response(response)
             payload = response_obj.get_json(silent=True)
             code = response_obj.status_code
@@ -2351,18 +3041,29 @@ def _run_async_bypass(job_id, link):
         )
     except Exception as exc:
         logging.exception("Async bypass job failed")
+        if used_key:
+            record_api_key_usage(used_key, False)
         _flow_update(job_id, "failed", f"Bypass flow crashed: {exc}")
 
 
 @app.route('/bypass/async', methods=['GET', 'POST'])
 def bypass_async():
-    """Start a non-blocking bypass and return a job id for status polling."""
+    ok_key, provided_key, err_payload, err_code, extra_headers = validate_request_api_key(consume_quota=True)
+    if not ok_key:
+        resp = jsonify(err_payload)
+        resp.status_code = err_code
+        for hk, hv in extra_headers.items():
+            resp.headers[hk] = hv
+        return resp
+
     if request.method == 'GET':
         link = (request.args.get('link') or request.args.get('url') or '').strip()
     else:
         data = request.get_json(silent=True) or {}
         link = (data.get('link') or data.get('url') or '').strip()
     if not link:
+        if provided_key:
+            record_api_key_usage(provided_key, False)
         return jsonify({
             "status": False,
             "developer": DEVELOPER,
@@ -2374,7 +3075,6 @@ def bypass_async():
     job_id = secrets.token_urlsafe(12)
     with _jobs_lock:
         if len(_jobs) >= _MAX_JOBS:
-            # Remove oldest finished jobs first; never interrupt active work.
             finished = [
                 (key, value.get("updated_at", 0))
                 for key, value in _jobs.items()
@@ -2397,7 +3097,7 @@ def bypass_async():
 
     threading.Thread(
         target=_run_async_bypass,
-        args=(job_id, link),
+        args=(job_id, link, provided_key),
         daemon=True,
         name=f"bypass-{job_id}",
     ).start()
@@ -2412,7 +3112,6 @@ def bypass_async():
 
 @app.route('/bypass/status/<job_id>', methods=['GET'])
 def bypass_status(job_id):
-    """Return all status messages received so far for an async request."""
     with _jobs_lock:
         job = _jobs.get(job_id)
         if not job:
@@ -2428,7 +3127,18 @@ def bypass_status(job_id):
 
 
 @app.route('/bypass', methods=['GET', 'POST'])
-def bypass(link_override=None):
+def bypass(link_override=None, _skip_key_check=False, _key_for_stats=None):
+    if _skip_key_check:
+        provided_key = _key_for_stats
+    else:
+        ok_key, provided_key, err_payload, err_code, extra_headers = validate_request_api_key(consume_quota=True)
+        if not ok_key:
+            resp = jsonify(err_payload)
+            resp.status_code = err_code
+            for hk, hv in extra_headers.items():
+                resp.headers[hk] = hv
+            return resp
+
     if request.method == 'GET':
         link = (request.args.get('link') or request.args.get('url') or '').strip()
     else:
@@ -2438,6 +3148,8 @@ def bypass(link_override=None):
         link = link_override.strip()
 
     if not link:
+        if provided_key:
+            record_api_key_usage(provided_key, False)
         return jsonify({"status": False, "developer": DEVELOPER, "message": "Missing 'link' parameter"}), 400
     if not link.startswith(('http://', 'https://')):
         link = 'https://' + link
@@ -2445,9 +3157,6 @@ def bypass(link_override=None):
     _flow_update(job_id, "processing", "Link received; starting bypass flow", link=link)
     _trace("REQUEST", f"start {link}")
 
-    # ── Alex API only for URLKing / MonteOlympus links ───────────────
-    # If Alex is offline or returns an error, continue with the original
-    # Telegram race instead of failing the request.
     t0 = time.time()
     if _should_use_alex(link):
         _flow_update(job_id, "processing", "Checking Alex resolver")
@@ -2455,6 +3164,8 @@ def bypass(link_override=None):
         if alex_winner:
             result_url = alex_winner["url"]
             extra = alex_winner.get("extra", {})
+            if provided_key:
+                record_api_key_usage(provided_key, True)
             _flow_update(job_id, "success", "Bypass successful", source=alex_winner["source"], url=result_url)
             return jsonify(_single_bypass_payload(
                 original=link,
@@ -2466,11 +3177,11 @@ def bypass(link_override=None):
             ))
         if alex_error:
             _flow_update(job_id, "processing", f"Alex resolver did not complete: {alex_error}; trying Telegram")
-            print(f"[Alex] {alex_error} — trying Telegram fallback")
 
-    # ── Account selection ─────────────────────────────────────────────
     acc_id, acc_state = get_next_active()
     if not acc_state:
+        if provided_key:
+            record_api_key_usage(provided_key, False)
         _flow_update(job_id, "failed", "No active Telegram account is available")
         return jsonify({
             "status":    False,
@@ -2481,11 +3192,9 @@ def bypass(link_override=None):
     req_id = secrets.token_hex(8)
     loop   = acc_state.get("loop")
 
-    # ── Respect bot toggles ───────────────────────────────────────────
-    use_dzhq    = bot_settings.get("dzhq", True)
-    use_nick    = bot_settings.get("nick", True)
+    use_dzhq = bot_settings.get("dzhq", True)
+    use_nick = bot_settings.get("nick", True)
 
-    # ── Mode resolution: primary bot runs first, other one is fallback ──
     primary = None
     if use_dzhq and use_nick:
         if bot_settings.get("random_mode", False):
@@ -2499,6 +3208,8 @@ def bypass(link_override=None):
     nick_first = primary == "nick"
 
     if not use_dzhq and not use_nick:
+        if provided_key:
+            record_api_key_usage(provided_key, False)
         _flow_update(job_id, "failed", "All bypass bots are disabled")
         return jsonify({
             "status":    False,
@@ -2510,30 +3221,24 @@ def bypass(link_override=None):
         "link":         link,
         "ts":           t0,
         "done":         False,
-        # DZHQ group
         "dzhq_event":   threading.Event(),
         "dzhq_result":  None,
         "dzhq_sent_id": None,
         "last_dzhq_ts": None,
-        # Nick DM
         "nick_event":   threading.Event(),
         "nick_result":  None,
         "last_nick_ts": None,
     }
     with accounts_lock:
         accounts[acc_id]["pending"][req_id] = req_entry
-        # Register in Nick DM queue (FIFO) only if Nick is enabled
-        # In DZHQ First mode, Nick queue registration is deferred until DZHQ fails
         if use_nick and primary != "dzhq":
             nick_lock = accounts[acc_id].get("nick_dm_lock")
             if nick_lock:
                 with nick_lock:
                     accounts[acc_id]["nick_dm_queue"].append(req_id)
 
-    TIMEOUT      = BYPASS_IDLE_TIMEOUT_SEC
-    DZHQ_TIMEOUT = 20.0   # How long to wait for DZHQ before falling back to Nick
+    TIMEOUT = BYPASS_IDLE_TIMEOUT_SEC
 
-    # ── Helper: send to Nick (used in both modes) ─────────────────────
     async def _send_nick(tg):
         try:
             await tg.send_message(NICK_BOT, link)
@@ -2541,7 +3246,6 @@ def bypass(link_override=None):
             _trace("NICK", f"sent {link}")
         except Exception as e:
             req_entry['nick_fail'] = f"Nick DM send error: {e}"
-            _trace("NICK", f"send failed for {link}: {e}")
             with accounts_lock:
                 nlk = accounts[acc_id].get("nick_dm_lock")
                 if nlk:
@@ -2550,7 +3254,6 @@ def bypass(link_override=None):
                         if req_id in q:
                             q.remove(req_id)
 
-    # ── Send to DZHQ ──────────────────────────────────────────────────
     async def _send_dzhq(tg):
         try:
             s1 = await tg.send_message(DZHQ_GROUP, f"/b {link}")
@@ -2559,9 +3262,7 @@ def bypass(link_override=None):
             _trace("DZHQ", f"sent /b for {link}, message_id={s1.id}")
         except Exception as e:
             req_entry['dzhq_fail'] = f"DZHQ send error: {e}"
-            _trace("DZHQ", f"send failed for {link}: {e}")
 
-    # ── MODE A: Sequential (DZHQ First / Nick First / Random) ─────────
     if seq_mode:
         _flow_update(job_id, "processing", f"Sent link to {primary.upper()}; waiting for its reply")
         async def _send_primary():
@@ -2574,13 +3275,13 @@ def bypass(link_override=None):
         except Exception as e:
             with accounts_lock:
                 accounts[acc_id]["pending"].pop(req_id, None)
+            if provided_key:
+                record_api_key_usage(provided_key, False)
             return jsonify({
                 "status":    False,
                 "developer": DEVELOPER,
                 "message":   f"Failed to send to {primary}: {e}",
             }), 500
-
-    # ── MODE B: Parallel — send to both simultaneously ────────────────
     else:
         _flow_update(job_id, "processing", "Sent link to enabled bypass bots; waiting for the first reply")
         async def _send_all():
@@ -2597,22 +3298,20 @@ def bypass(link_override=None):
         except Exception as e:
             with accounts_lock:
                 accounts[acc_id]["pending"].pop(req_id, None)
+            if provided_key:
+                record_api_key_usage(provided_key, False)
             return jsonify({
                 "status":    False,
                 "developer": DEVELOPER,
                 "message":   f"Failed to send: {e}",
             }), 500
 
-    # ── Race / watcher setup ──────────────────────────────────────────
     active_bots = sum([use_dzhq, use_nick])
-
     race_event  = threading.Event()
     race_winner = {}
     race_lock   = threading.Lock()
     done_count  = [0]
     done_lock   = threading.Lock()
-    # DZHQ First uses one watcher for both sequential stages. Counting both
-    # bots here would leave the request waiting forever after both fail.
     watcher_goal = 1 if seq_mode else active_bots
 
     def _declare_winner(source, data):
@@ -2621,16 +3320,15 @@ def bypass(link_override=None):
                 return False
             race_winner['source'] = source
             race_winner['data']   = data
-            req_entry['race_done'] = True   # signal Nick handler: race already won
+            req_entry['race_done'] = True
             race_event.set()
-            _trace(source.upper(), f"winner for {link}: {data}")
             return True
 
     def _watcher_done():
         with done_lock:
             done_count[0] += 1
             if done_count[0] >= watcher_goal:
-                race_event.set()   # all active bots timed out / failed
+                race_event.set()
 
     request_budget = (
         TIMEOUT * (2 if seq_mode else 1)
@@ -2652,35 +3350,32 @@ def bypass(link_override=None):
         while not race_event.is_set():
             last_seen = req_entry.get("last_dzhq_ts") or t0
             remaining = _remaining(last_seen)
-            if remaining is not None and remaining <= 0: break
+            if remaining is not None and remaining <= 0:
+                break
             if ev.wait(timeout=0.3 if remaining is None else min(0.3, remaining)):
                 res = req_entry.get('dzhq_result')
                 if res and res[0].get('status') == 'ok':
                     _declare_winner("dzhq", res)
                 break
 
-        # ── DZHQ First fallback: DZHQ failed/timed out → now send Nick ─
         if dzhq_first and not race_event.is_set():
-            print(f"[Bypass] DZHQ First: DZHQ failed/timeout — sending to Nick now")
-            # Register Nick in queue
             with accounts_lock:
                 nlk = accounts[acc_id].get("nick_dm_lock")
                 if nlk:
                     with nlk:
                         accounts[acc_id]["nick_dm_queue"].append(req_id)
-            # Send to Nick
             async def _fallback_nick():
                 await _send_nick(acc_state["client"])
             try:
                 asyncio.run_coroutine_threadsafe(_fallback_nick(), loop).result(timeout=10)
-            except Exception as e:
-                print(f"[Bypass] DZHQ First fallback Nick send error: {e}")
-            # Now watch Nick with remaining time
-            nick_ev   = req_entry['nick_event']
+            except Exception:
+                pass
+            nick_ev = req_entry['nick_event']
             while not race_event.is_set():
                 last_seen = req_entry.get("last_nick_ts") or time.time()
                 rem = _remaining(last_seen)
-                if rem is not None and rem <= 0: break
+                if rem is not None and rem <= 0:
+                    break
                 if nick_ev.wait(timeout=0.3 if rem is None else min(0.3, rem)):
                     r = req_entry.get('nick_result')
                     if r and r.get('status') == 'ok':
@@ -2694,27 +3389,27 @@ def bypass(link_override=None):
         while not race_event.is_set():
             last_seen = req_entry.get("last_nick_ts") or t0
             remaining = _remaining(last_seen)
-            if remaining is not None and remaining <= 0: break
+            if remaining is not None and remaining <= 0:
+                break
             if ev.wait(timeout=0.3 if remaining is None else min(0.3, remaining)):
                 r = req_entry.get('nick_result')
                 if r and r.get('status') == 'ok':
                     _declare_winner("nick", r)
                 break
 
-        # ── Nick First fallback: Nick failed/timed out → now send DZHQ ─
         if nick_first and not race_event.is_set():
-            print("[Bypass] Nick First: Nick failed/timeout — sending to DZHQ now")
             async def _fallback_dzhq():
                 await _send_dzhq(acc_state["client"])
             try:
                 asyncio.run_coroutine_threadsafe(_fallback_dzhq(), loop).result(timeout=10)
-            except Exception as e:
-                print(f"[Bypass] Nick First fallback DZHQ send error: {e}")
+            except Exception:
+                pass
             dz_ev = req_entry['dzhq_event']
             while not race_event.is_set():
                 last_seen = req_entry.get("last_dzhq_ts") or time.time()
                 rem = _remaining(last_seen)
-                if rem is not None and rem <= 0: break
+                if rem is not None and rem <= 0:
+                    break
                 if dz_ev.wait(timeout=0.3 if rem is None else min(0.3, rem)):
                     res = req_entry.get('dzhq_result')
                     if res and res[0].get('status') == 'ok':
@@ -2724,34 +3419,27 @@ def bypass(link_override=None):
         _watcher_done()
 
     threads = []
-    # In sequential modes only the primary watcher runs; it handles the
-    # fallback bot itself. In parallel mode both watchers run together.
     if (use_dzhq and not seq_mode) or dzhq_first:
         t1 = threading.Thread(target=_watch_dzhq, daemon=True)
         t1.start(); threads.append(t1)
     if (use_nick and not seq_mode) or nick_first:
         t3 = threading.Thread(target=_watch_nick, daemon=True)
         t3.start(); threads.append(t3)
-    # Even if a watcher is unexpectedly lost, never hold the HTTP request open
-    # forever.
     race_event.wait(timeout=max(0.0, request_deadline - time.monotonic()))
 
-    # Cleanup
     async def _cleanup():
         tg = acc_state["client"]
-        for gid, key in ((DZHQ_GROUP, 'dzhq_sent_id'),):
-            mid = req_entry.get(key)
-            if mid:
-                try:
-                    await tg.delete_messages(gid, [mid])
-                except:
-                    pass
+        mid = req_entry.get('dzhq_sent_id')
+        if mid:
+            try:
+                await tg.delete_messages(DZHQ_GROUP, [mid])
+            except Exception:
+                pass
     try:
         asyncio.run_coroutine_threadsafe(_cleanup(), loop)
-    except:
+    except Exception:
         pass
 
-    # Remove from nick queue if still there
     with accounts_lock:
         accounts[acc_id]["pending"].pop(req_id, None)
         nlk = accounts[acc_id].get("nick_dm_lock")
@@ -2773,9 +3461,11 @@ def bypass(link_override=None):
             else:
                 accounts[acc_id]['fail_count'] += 1
 
+    if provided_key:
+        record_api_key_usage(provided_key, won)
+
     if not won:
         _flow_update(job_id, "failed", "All bypass bots failed or timed out", response_ms=f"{ms}ms")
-        _trace("RESULT", f"failed for {link}: dzhq={req_entry.get('dzhq_fail', 'no response')} nick={req_entry.get('nick_fail', 'no response')}")
         return jsonify({
             "status":      False,
             "developer":   DEVELOPER,
@@ -2789,9 +3479,7 @@ def bypass(link_override=None):
     data   = race_winner['data']
     acct   = acc_state.get("name", "unknown")
     _flow_update(job_id, "success", "Bypass successful", source=source)
-    _trace("RESULT", f"success for {link}: source={source} data={data}")
 
-    # Build unified response
     if source == "nick":
         if isinstance(data.get("bypassed"), str) and data.get("bypassed"):
             return jsonify(_single_bypass_payload(
@@ -2805,7 +3493,7 @@ def bypass(link_override=None):
 
         links = {}
         if data.get('original'): links["original"] = data['original']
-        if data.get('bypassed'): links["bypassed"]  = data['bypassed']
+        if data.get('bypassed'): links["bypassed"] = data['bypassed']
         return jsonify({
             "status":      True,
             "developer":   DEVELOPER,
@@ -2815,8 +3503,7 @@ def bypass(link_override=None):
             "links":       links,
         })
 
-    # source == "dzhq"
-    r     = data[0]
+    r = data[0]
     if (
         len(data) == 1
         and isinstance(r.get("bypassed"), str)
@@ -2856,7 +3543,6 @@ def bypass(link_override=None):
     return jsonify(resp)
 
 
-
 # ==================== FLASK SERVER ====================
 def run_flask():
     app.run(host='0.0.0.0', port=PORT, debug=False, use_reloader=False, threaded=True)
@@ -2865,13 +3551,15 @@ def run_flask():
 # ==================== STARTUP ====================
 if __name__ == '__main__':
     try:
+        load_api_keys_from_file()
+    except Exception as e:
+        print(f"⚠️ Could not load saved API keys: {e}")
+
+    try:
         load_accounts_from_file()
     except Exception as e:
         print(f"⚠️ Could not load saved accounts: {e}")
 
-    # Do not auto-load a default Telegram session. The API and Admin Panel
-    # must remain available even when there is no connected account; accounts
-    # can be added or updated securely from /admin.
     if accounts:
         print(f"ℹ️ Saved accounts loaded: {len(accounts)}")
     else:
