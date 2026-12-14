@@ -3469,9 +3469,6 @@ def _clean_bypass_response(
         "status":      True,
         "developer":   DEVELOPER,
         "response_ms": f"{int(max(0, response_ms))}ms",
-        "source":      source,
-        "module":      module,
-        "account":     account,
         "url":         bypassed,
         "links":       clean_links,
     }
